@@ -7,7 +7,8 @@ const require = createRequire(import.meta.url);
 let pw; try { pw = require('playwright'); } catch { pw = createRequire('/opt/node22/lib/node_modules/')('playwright'); }
 const { chromium, devices } = pw;
 const SHOTS = process.env.SHOTS || '/tmp/shots';
-const FIXTURE = new URL('./fixtures/label1-photo.jpg', import.meta.url).pathname;
+const FIXTURE = new URL('./fixtures/label1-photo.jpg', import.meta.url).pathname; // Supplement Facts panel
+const FRONT = new URL('./fixtures/front-d3k2.jpg', import.meta.url).pathname; // front of the same (fictional) bottle
 fs.mkdirSync(SHOTS, { recursive: true });
 
 const BASE = process.env.BASE || 'http://localhost:8080/';
@@ -20,10 +21,12 @@ const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFacto
 const page = await ctx.newPage();
 page.setDefaultTimeout(8000);
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') errors.push(`console.${m.type()}: ${m.text()}`); });
+// "Estimating resolution as N" is the OCR engine's own log line, not an app error.
+page.on('console', m => { if ((m.type() === 'error' || m.type() === 'warning') && !/^Estimating resolution as \d+$/.test(m.text())) errors.push(`console.${m.type()}: ${m.text()}`); });
 page.on('dialog', d => { errors.push('native dialog: ' + d.message()); d.dismiss(); });
-const step = async (label, fn) => { try { await fn(); console.log('ok  ', label); } catch (e) { console.log('FAIL', label, '-', e.message.split('\n')[0]); errors.push(label + ': ' + e.message.split('\n')[0]); await page.screenshot({ path: `${SHOTS}/fail-${label.replace(/\W+/g, '-')}.png` }).catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.getElementById('dialog-wrap')?.remove()).catch(() => {}); } };
+const step = async (label, fn) => { try { await Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error('step took over 3 minutes')), 180000))]); console.log('ok  ', label); } catch (e) { console.log('FAIL', label, '-', e.message.split('\n')[0]); errors.push(label + ': ' + e.message.split('\n')[0]); await page.screenshot({ path: `${SHOTS}/fail-${label.replace(/\W+/g, '-')}.png` }).catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.getElementById('dialog-wrap')?.remove()).catch(() => {}); } };
 const tap = sel => page.locator(sel).first().tap();
+const pick = async (sel, file) => { const fc = page.waitForEvent('filechooser'); await tap(sel); await (await fc).setFiles(file); };
 const downloads = [];
 page.on('download', d => downloads.push(d));
 
@@ -144,17 +147,46 @@ await step('invalid backup file is rejected', async () => {
   await page.waitForTimeout(300); const t = await page.locator('#toast').innerText(); if (!/isn.t a Supps backup/.test(t)) throw new Error(t);
   await tap('#sheet [data-close]');
 });
-await step('photo scan (on-device OCR)', async () => {
-  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-lib');
+await step('scan label: front + Supplement Facts (on-device OCR)', async () => {
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await shot(page, '22a-scan');
   const t0 = Date.now();
-  const fc = page.waitForEvent('filechooser'); await tap('#a-lib'); (await fc).setFiles(FIXTURE);
-  await page.waitForSelector('#pg', { timeout: 5000 }); await page.waitForTimeout(800); await shot(page, '22-reading');
-  await page.waitForSelector('#s-save', { timeout: 90000 });
-  console.log('     OCR took', Date.now() - t0, 'ms');
+  await pick('.slot[data-k=front] [data-lib]', FRONT);
+  await pick('.slot[data-k=facts] [data-lib]', FIXTURE);
+  await shot(page, '22-reading');
+  await page.waitForFunction(() => document.querySelectorAll('.slot .sl-t span.ok, .slot .sl-t span.warn').length === 2, null, { timeout: 90000 });
+  console.log('     both photos read in', Date.now() - t0, 'ms');
+  await shot(page, '22b-scan-done');
+  await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 30000 });
   await page.waitForTimeout(400); await shot(page, '23-scanned');
+  const got = { name: await page.inputValue('#s-name'), brand: await page.inputValue('#s-brand'), stock: await page.inputValue('#s-stock'), n: await page.locator('.irw').count(), photos: await page.locator('.pht img').count() };
+  console.log('     ' + JSON.stringify(got));
   const ings = await page.$$eval('.irw', rs => rs.map(r => [...r.querySelectorAll('input,select')].map(i => i.value).join(' | ')));
   console.log('     ' + ings.join('\n     '));
+  if (got.name !== 'Vitamin D3 + K2' || got.brand !== 'Northfield Labs' || got.stock !== '60' || got.n < 2 || got.photos !== 2) throw new Error(JSON.stringify(got));
   await tap('#s-save'); await page.waitForTimeout(300);
+  const s = await page.evaluate(async () => { const s = window.__supps.S.supps.at(-1); const k = await window.__supps.store.photos.keys(); return { face: /^data:image\/jpeg/.test(s.face || ''), hasFront: s.hasFront, hasPhoto: s.hasPhoto, keys: k.filter(x => x.startsWith(s.id)).length, icon: !!document.querySelector(`#sl .row[data-id="${s.id}"] .av.img img`) }; });
+  if (!s.face || !s.hasFront || !s.hasPhoto || s.keys !== 2 || !s.icon) throw new Error(JSON.stringify(s));
+  await shot(page, '23c-supps-icons');
+});
+await step('scan: a Supplement Facts photo in the first slot still reads', async () => {
+  await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await pick('.slot[data-k=front] [data-lib]', FIXTURE);
+  await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 90000 });
+  const got = { n: await page.locator('.irw').count(), front: await page.locator('.pht[data-ph=front] img').count(), facts: await page.locator('.pht[data-ph=facts] img').count() };
+  if (got.n < 2 || got.front !== 0 || got.facts !== 1) throw new Error(JSON.stringify(got));
+  await tap('#sheet [data-close]');
+});
+await step('add a front photo to a supplement you already have', async () => {
+  const sid = await page.evaluate(() => window.__supps.S.supps.find(s => !s.hasFront && !s.archived).id);
+  await page.locator(`#sl .row[data-id="${sid}"]`).tap(); await page.waitForSelector('.pht.add[data-ph=front]');
+  await pick('.pht.add[data-ph=front]', FRONT);
+  await page.waitForSelector('.pht[data-ph=front] img');
+  const s = await page.evaluate(sid => { const s = window.__supps.S.supps.find(x => x.id === sid); return { hasFront: s.hasFront, face: !!s.face }; }, sid);
+  if (!s.hasFront || !s.face) throw new Error(JSON.stringify(s));
+  await tap('.pht[data-ph=front]'); await page.waitForSelector('.pv [data-c]'); await shot(page, '23b-photo-view'); await tap('.pv [data-c]');
+  await tap('#sheet [data-close]');
+  if (!(await page.locator(`#sl .row[data-id="${sid}"] .av.img`).count())) throw new Error('no icon in the list');
 });
 await step('share sheet + PDF', async () => {
   await tap('#tabs [data-tab=stats]'); await tap('#b-share'); await page.waitForSelector('[data-x=pdf]'); await shot(page, '24-share');
@@ -197,6 +229,14 @@ await step('backup → erase → restore', async () => {
   const photos = await page.evaluate(() => window.__supps.store.photos.keys());
   console.log('     restored', JSON.stringify(after), 'photos', photos.length);
 });
+await step('deleting a supplement removes both photos', async () => {
+  await tap('#tabs [data-tab=supps]');
+  const sid = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Vitamin D3 + K2' && s.hasFront).id);
+  await page.locator(`#sl .row[data-id="${sid}"]`).tap(); await page.waitForSelector('#s-del'); await tap('#s-del');
+  await page.waitForSelector('#dialog'); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForTimeout(300);
+  const left = await page.evaluate(async sid => ({ supp: !!window.__supps.S.supps.find(s => s.id === sid), keys: (await window.__supps.store.photos.keys()).filter(k => k.startsWith(sid)) }), sid);
+  if (left.supp || left.keys.length) throw new Error(JSON.stringify(left));
+});
 await step('remove sample data keeps own supplements', async () => {
   await tap('#tabs [data-tab=log]'); await page.waitForSelector('#dm-rm');
   const own = await page.evaluate(() => window.__supps.S.supps.filter(s => !s.demo).map(s => s.name));
@@ -212,9 +252,11 @@ await step('works offline (app + label reader)', async () => {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await ctx.setOffline(true);
   await page.reload(); await page.waitForSelector('#ql .row', { timeout: 8000 });
-  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-lib');
-  const fc = page.waitForEvent('filechooser'); await tap('#a-lib'); (await fc).setFiles(FIXTURE);
-  await page.waitForSelector('#s-save', { timeout: 60000 });
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await pick('.slot[data-k=front] [data-lib]', FRONT);
+  await pick('.slot[data-k=facts] [data-lib]', FIXTURE);
+  await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 60000 });
+  const name = await page.inputValue('#s-name'); if (name !== 'Vitamin D3 + K2') throw new Error('offline front read: ' + name);
   const n = await page.locator('.irw').count(); if (n < 2) throw new Error('offline OCR found ' + n);
   await ctx.setOffline(false);
 });

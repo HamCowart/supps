@@ -906,13 +906,114 @@ export function textSummary(S, st, opts = {}) {
   return L.join('\n');
 }
 
+/* ------------------------------------------------------- front of the bottle */
+// Known ingredient anywhere in a line ("EXTRA STRENGTH VITAMIN D3" -> "Vitamin D").
+export function knownIn(text) {
+  const w = stripName(text).split(' ');
+  for (let i = 0; i < w.length; i++) {
+    const t = w.slice(i).join(' ');
+    for (const [re, k] of ALIASES) if (re.test(t)) return k === 'Probiotics' ? null : k;
+  }
+  return null;
+}
+// "NATURE'S PEAK VITAMIN D3" -> "Nature's Peak Vitamin D3"; short codes with digits stay upper case (D3, K2, B12, MK-7, 5-HTP).
+export function titleCase(t) {
+  return String(t).toLowerCase().replace(/[a-z0-9][a-z0-9'’\-+.]*/g, w => /^\d+(mcg|mg|ml|g)$/.test(w) ? w
+    : /\d/.test(w) && (w.match(/[a-z]/g) || []).length <= 3 ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1))
+    .replace(/\bCoq10\b|\bCOQ10\b/i, 'CoQ10').replace(/\b(Usp|Epa|Dha|Nad|Nmn|Msm|Dhea|Gaba|Hmb|Mct|Cfu|Dfe|Iu|Nac|Pqq)\b/g, m => m.toUpperCase())
+    .replace(/\b(Mcg|Mg|Ml)\b/g, m => m.toLowerCase());
+}
+const FRONT_JUNK = /\b(dietary|supplement|softgels?|capsules?|caps|veg(etarian|gie)?|tablets?|caplets?|gumm(y|ies)|chewables?|lozenges?|count|ct|servings?|non[- ]?gmo|gluten|vegan|usp|verified|certified|natural(ly)?|tested|free|artificial|since|www|com|net|wt|per|daily|supports|healthy|health|formula|potency|strength|value|size|bonus|new|improved|quality|premium|maximum|absorption|burpless|odorless|enteric|coated|release|kosher|halal|guaranteed|grade|clinically)\b/i;
+const UNIT_WORD = /^(mcg|mg|ml|iu|dfe|rae|cfu|msm|nmn|nsf|pqq)$/i;
+// Join pieces of one printed line (Tesseract's sparse mode splits them) and "+ K2" lines under a product name.
+function frontRows(lines) {
+  const ls = lines.map(l => ({ text: String(l.text || '').trim(), conf: l.conf ?? 100, h: l.h || 0, y: l.y || 0, x: l.x || 0, x1: l.x1 || l.x || 0 }))
+    .filter(l => l.text).sort((a, b) => a.y - b.y || a.x - b.x);
+  const rows = [];
+  for (const l of ls) {
+    const r = rows.find(r => { const hi = Math.max(r.h, l.h), gap = Math.max(l.x - r.x1, r.x - l.x1);
+      return Math.abs(r.y + r.h / 2 - (l.y + l.h / 2)) < 0.35 * hi && Math.min(r.h, l.h) / (hi || 1) > 0.7 && gap < 1.5 * hi; });
+    if (r) { r.parts.push(l); r.x = Math.min(r.x, l.x); r.x1 = Math.max(r.x1, l.x1); r.h = Math.max(r.h, l.h); r.conf = Math.min(r.conf, l.conf); }
+    else rows.push({ ...l, parts: [l] });
+  }
+  for (const r of rows) { r.text = r.parts.sort((a, b) => a.x - b.x).map(p => p.text).join(' '); r.b = r.y + r.h; }
+  // A product name printed on two lines ("WOMEN'S" over "MULTI", "VITAMIN D3" over "+ K2") is one name.
+  const maxH = Math.max(1, ...rows.map(r => r.h)), out = [];
+  for (const r of rows.sort((a, b) => a.y - b.y)) {
+    const p = out[out.length - 1];
+    if (p) {
+      const ratio = Math.min(p.h, r.h) / (Math.max(p.h, r.h) || 1), gap = r.y - p.b;
+      const overlap = Math.min(p.x1, r.x1) - Math.max(p.x, r.x) > 0.3 * Math.min(p.x1 - p.x, r.x1 - r.x);
+      const joins = /^(\+|&|and\b|with\b|plus\b)/i.test(r.text) ? ratio > 0.6 && gap < 0.9 * p.h
+        : ratio > 0.85 && overlap && Math.min(p.h, r.h) >= 0.85 * maxH && gap < 0.6 * Math.max(p.h, r.h);
+      if (joins) { p.text += ' ' + r.text; p.h = Math.max(p.h, r.h); p.b = r.b; p.x = Math.min(p.x, r.x); p.x1 = Math.max(p.x1, r.x1); p.conf = Math.min(p.conf, r.conf); continue; }
+    }
+    out.push(r);
+  }
+  return out;
+}
+// Text that reads like a Supplement Facts panel (headings), even when the rows themselves came out jumbled.
+export function looksLikeFacts(text) {
+  const t = String(text || '');
+  return [/\bfacts\b/i, /serving\s*size/i, /servings?\s*per/i, /amount\s*per/i, /daily\s*value/i, /other\s*ingredients/i].filter(re => re.test(t)).length >= 2;
+}
+// "60 SOFTGELS" / "120 Veg Capsules" on the front -> { count: 60, form: 'softgel' }
+export function frontCount(text) {
+  const m = String(text || '').match(/\b(\d{2,4})\s*(?:(?:veg(?:etarian|gie|an)?\.?|liquid|vegan|mini|easy[- ]to[- ]swallow|easy[- ]swallow|delayed[- ]release|rapid[- ]release)\s*)?(soft\s?gels?|capsules?|caps\b|vcaps?|tablets?|tabs\b|caplets?|gumm(?:y|ies)|chewables?|lozenges?|count\b|ct\b)/i);
+  if (!m || +m[1] < 10 || +m[1] > 1000) return null;
+  return { count: +m[1], form: guessForm(m[2]) || null };
+}
+/* Name and brand ideas from the text on the front of a bottle.
+   lines: [{ text, conf, h: text height in px, y: top, x, x1: left/right in px }].
+   Returns { name, brand, names: [], brands: [] (all ideas, best first, for one-tap choices), count, form }. */
+const nextTo = (a, b) => { const hi = Math.max(a.h, b.h);
+  return Math.min(a.h, b.h) / (hi || 1) > 0.8 && Math.abs(a.y < b.y ? b.y - (a.y + a.h) : a.y - (b.y + b.h)) < 0.6 * hi
+    && Math.min(a.x1 || 0, b.x1 || 0) - Math.max(a.x || 0, b.x || 0) > 0; };
+export function frontIdeas(lines) {
+  const all = lines || [], good = all.filter(l => (l.conf ?? 100) >= 55);
+  // The reader is sometimes unsure of big title words it read right ("WOMEN'S" over "MULTI"):
+  // keep a clean-looking line that sits right next to a confident line of the same size.
+  for (const l of all) if ((l.conf ?? 100) < 55 && (l.conf ?? 0) >= 5 && /^[A-Za-z][A-Za-z'’\- ]{2,}$/.test(String(l.text || '').trim())
+    && String(l.text).trim().split(/\s+/).every(w => /[aeiouy]/i.test(w)) && good.some(g => nextTo(g, l))) good.push(l);
+  const rows = frontRows(good);
+  const seen = new Set(), c = [];
+  let maxH = 1, maxY = 1;
+  for (const l of rows) { maxH = Math.max(maxH, l.h); maxY = Math.max(maxY, l.y); }
+  for (const l of rows) {
+    let t = l.text.replace(/\([^)]*\)?/g, ' ').replace(/[®™©|_~=<>{}\[\]\\"“”•·*†‡]/g, ' ').replace(/\s+/g, ' ').trim();
+    t = t.replace(/^[^A-Za-z0-9+]+/, '').replace(/[^A-Za-z0-9+)%]+$/, '');
+    while (/\s[a-z]{1,2}$/.test(t) && !/\s(mg|iu|ml)$/i.test(t)) t = t.replace(/\s[a-z]{1,2}$/, ''); // OCR crumbs like " mo"
+    if (t.length < 3) continue;
+    const letters = (t.match(/[A-Za-z]/g) || []).length, chars = t.replace(/\s/g, '').length;
+    if (letters < 3 || letters / chars < 0.6) continue;
+    if (t.split(' ').some(w => w.length > 2 && !/[aeiouy0-9]/i.test(w) && !UNIT_WORD.test(w))) continue; // noise like "Hfgrkt"
+    const key = knownIn(t);
+    if (!key && FRONT_JUNK.test(t)) continue;
+    const nice = /[a-z]/.test(t) && /[A-Z]/.test(t) ? t : titleCase(t);
+    const id = nice.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    c.push({ t: nice.length > 40 ? nice.slice(0, 40).replace(/\s+\S*$/, '') : nice, h: l.h / maxH, y: l.y / maxY, key });
+  }
+  // Product name: the biggest line naming an ingredient; with none, the biggest line of all.
+  // Brand: of the rest, big and near the top (logos sit above the product name).
+  const named = c.filter(x => x.key).sort((a, b) => b.h - a.h), others = c.filter(x => !x.key);
+  const top = x => x.h * 0.6 + (1 - x.y) * 0.4, byTop = a => [...a].sort((x, y) => top(y) - top(x));
+  let name = named[0], rest = others;
+  if (!name && others.length) { name = [...others].sort((a, b) => b.h - a.h)[0]; rest = others.filter(x => x !== name); }
+  const brand = byTop(rest)[0];
+  const cnt = frontCount(good.map(l => l.text).join('\n'));
+  return { name: name ? name.t : null, brand: brand ? brand.t : null, names: named.map(x => x.t).slice(0, 3), brands: byTop(others).map(x => x.t).slice(0, 3),
+    count: cnt ? cnt.count : null, form: cnt ? cnt.form : null };
+}
+
 /* ------------------------------------------------------------ sample data */
 // When an id was made: ids from uid() start with the creation time in base 36.
 export const idTime = id => { const t = parseInt(String(id || '').slice(0, 8), 36); return t > 1.5e12 && t < 3e12 ? t : 0; };
 // Sample items are marked demo:true. Sample data loaded before that marking is recognised by its ids,
 // which were all made in the same moment as the 'Sample Brand' supplements.
 export function sampleMarker(S) {
-  if (!S.demo) return null;
+  if (!S.demo || (S.supps || []).some(s => s.demo)) return null; // marked sample data needs no guessing
   const t = S.supps.filter(s => s.brand === 'Sample Brand').map(s => idTime(s.id) || s.created || 0).filter(Boolean);
   return t.length ? Math.min(...t) : null;
 }

@@ -12,7 +12,7 @@ A web app for iPhone (add it to the Home Screen from Safari) to log supplements 
 
 ## What it does
 
-- **Add a supplement** by photographing the Supplement Facts label, pasting text from iPhone Live Text, or typing it in. Amounts are checked against the label's %DV and likely misreads are flagged for review.
+- **Add a supplement** by scanning two photos (the front of the bottle for the name, brand, count and list icon, then the Supplement Facts for the ingredients), pasting text from iPhone Live Text, or typing it in. Amounts are checked against the label's %DV and likely misreads are flagged for review.
 - **Log in one tap:** tap a name for your usual amount, use +/−, or tap a routine (Morning, Evening). Change the time if you took them earlier.
 - **Stats:** average daily intake of every ingredient across all products, % Daily Value, days above the adult upper limit (UL), ingredients that come from more than one product, consistency per supplement.
 - **How you feel:** quick 1 to 5 check-ins (energy, mood, sleep, digestion, pain, or your own measures) and a simple comparison of ratings on days with and without each supplement.

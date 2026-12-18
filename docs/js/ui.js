@@ -47,6 +47,7 @@ export function toast(msg, action, fn, ms = 4000) {
 /* Bottom sheet. html = body; foot = optional fixed footer (e.g. Save button). */
 let onCloseFn = null;
 export function sheet(title, html, { foot = '', onMount, onClose, headRight = '' } = {}) {
+  const prev = onCloseFn; onCloseFn = null; if (prev) prev(); // the sheet being replaced is gone too
   const s = $('#sheet');
   s.innerHTML = `<div class="sh-head"><h2>${esc(title)}</h2><div style="display:flex;gap:8px;align-items:center">${headRight}<button class="close" data-close aria-label="Close">${ic('x')}</button></div></div>
     <div class="sh-body">${html}</div>${foot ? `<div class="sh-foot" style="padding:10px 16px calc(var(--sab) + 12px);border-top:1px solid var(--line);background:var(--bg)">${foot}</div>` : ''}`;

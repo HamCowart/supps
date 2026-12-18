@@ -30,8 +30,8 @@ test('remove sample data loaded by an older version (unmarked), keep own entries
   assert.equal(S.supps.length, 7, 'input not mutated');
 });
 
-test('remove sample data marked demo:true', () => {
-  const S = demoState();
+test('remove sample data marked demo:true (own items added seconds later are kept)', () => {
+  const S = demoState(); S.demo = true;
   for (const a of [S.supps, S.logs, S.checkins, S.routines]) for (const x of a) x.demo = true;
   const mine = { id: C.uid(), name: 'Mine', form: 'capsule', servingSize: 1, ingredients: [] };
   S.supps.push(mine); S.logs.push({ id: C.uid(), ts: Date.now(), items: [{ s: mine.id, q: 1 }] });

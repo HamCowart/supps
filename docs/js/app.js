@@ -33,7 +33,9 @@ function initials(name) {
 }
 const HUES = [172, 205, 228, 262, 292, 330, 14, 34, 52, 96, 140];
 function hue(s) { let h = 0; for (const c of String(s.name || s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return s.hue ?? HUES[h % HUES.length]; }
-const avatar = s => `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
+const FACE_OK = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+const avatar = s => s.face && FACE_OK.test(s.face) ? `<div class="av img" aria-hidden="true"><img src="${s.face}" alt=""></div>`
+  : `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
 
 /* ---------- header / tabs ---------- */
 function header(title, sub = '', actions = '') {
@@ -82,7 +84,7 @@ function renderLog() {
   const acts = active();
   if (!acts.length) {
     v.innerHTML = installBanner() + `<div class="empty"><div class="art">${ic('pill')}</div><h2>Add your supplements</h2>
-      <p>Snap the <b>Supplement Facts</b> label and the ingredients fill in for you.</p>
+      <p>Snap the <b>front of the bottle</b> and its <b>Supplement Facts</b>, and the details fill in for you.</p>
       <button class="btn" id="e-add" style="max-width:320px;margin:0 auto">${ic('camera')}Add a supplement</button>
       <p class="small" style="margin-top:18px">Just looking? <button class="link" id="e-demo">Try it with sample data</button></p></div>`;
     $('#e-add').onclick = () => openAdd();
@@ -290,7 +292,7 @@ async function removeSample(skipConfirm) {
   if (!skipConfirm && !(await confirmBox('Remove sample data?', `This removes the sample's ${parts.join(', ')}. Anything you added yourself stays.`, 'Remove sample data', true))) return false;
   const { S: out, removed } = C.removeSampleData(S);
   S = out;
-  for (const id of removed) { delete qty[id]; store.photos.del(id); }
+  for (const id of removed) { delete qty[id]; store.photos.del(id); store.photos.del(id + ':front'); }
   activeRoutine = null; orderCache = null;
   save(); closeSheet(); render(); toast('Sample data removed');
   return true;
@@ -588,15 +590,13 @@ async function openAdd() {
   import('./ocr.js').then(m => m.prewarm()).catch(() => {});
   sheet('Add supplement', `
     <div class="scan">
-      <button class="tile main" id="a-cam"><span class="ic">${ic('camera')}</span><b>Scan label</b><span>Take a photo of the Supplement Facts</span></button>
-      <button class="tile" id="a-lib"><span class="ic">${ic('image')}</span><b>Choose photo</b><span>A label photo you already took</span></button>
+      <button class="tile main wide" id="a-scan"><span class="ic">${ic('camera')}</span><span class="tt"><b>Scan label</b><span>Two photos: the front of the bottle, then the Supplement Facts</span></span></button>
       <button class="tile" id="a-paste"><span class="ic">${ic('paste')}</span><b>Paste text</b><span>Most accurate: use iPhone Live Text</span></button>
       <button class="tile" id="a-man"><span class="ic">${ic('edit')}</span><b>Type it in</b><span>Enter the label by hand</span></button>
     </div>
-    <div class="card small" style="margin:0"><b>For the best photo</b><div class="muted" style="margin-top:4px">Fill the frame with the Supplement Facts panel, hold the phone straight on, and avoid glare. Text is read on your phone; nothing is uploaded.</div></div>`, {
+    <p class="tiny muted" style="margin:0 2px">Labels are read on your phone. Nothing is uploaded.</p>`, {
     onMount: () => {
-      $('#a-cam').onclick = () => pickPhoto('#f-cam');
-      $('#a-lib').onclick = () => pickPhoto('#f-lib');
+      $('#a-scan').onclick = scanSheet;
       $('#a-paste').onclick = pasteSheet;
       $('#a-man').onclick = () => editSupp(null, {});
     },
@@ -604,29 +604,124 @@ async function openAdd() {
 }
 function pickPhoto(sel, onFile) {
   const inp = $(sel); inp.value = '';
-  inp.onchange = () => { const f = inp.files && inp.files[0]; if (f) (onFile || scanFile)(f); };
+  inp.onchange = () => { const f = inp.files && inp.files[0]; if (f) onFile(f); };
   inp.click();
 }
-async function scanFile(file) {
-  let cancelled = false, photoBlob = null;
-  const url = URL.createObjectURL(file);
-  sheet('Reading label…', `<img class="photo" src="${url}" alt="Label photo"><div class="progress"><i id="pg"></i></div><p class="small muted" id="ps" style="margin:0 0 14px">Preparing photo…</p>
-    <button class="btn sec" id="skip">Type it in instead</button>`, { onClose: () => { cancelled = true; } });
-  $('#skip').onclick = () => { cancelled = true; editSupp(null, { photoBlob }); };
-  try {
-    const ocr = await import('./ocr.js');
-    const r = await ocr.readLabel(file, (p, msg) => { if (cancelled) return; const pg = $('#pg'), ps = $('#ps'); if (pg) pg.style.width = Math.round(p * 100) + '%'; if (ps && msg) ps.textContent = msg; });
-    if (cancelled) return;
-    photoBlob = r.photo;
-    const n = r.ingredients.length, flagged = r.ingredients.filter(i => i.check).length;
-    editSupp(null, { ...r, photoBlob: r.photo, rawText: r.text, scanned: true });
-    toast(n ? `Found ${plural(n, 'ingredient')}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.` : 'Couldn’t read the ingredients. Try Paste text (Live Text) or type them in.', null, null, 6000);
-  } catch (e) {
-    console.error(e);
-    if (cancelled) return;
-    editSupp(null, { photoBlob });
-    toast(navigator.onLine === false ? 'The text reader needs internet the first time. Type the label in for now.' : 'Couldn’t read that photo. Type it in, or try Paste text.', null, null, 6000);
-  } finally { setTimeout(() => URL.revokeObjectURL(url), 30000); }
+/* Scan: photo 1 = front of the bottle (name, brand, icon), photo 2 = Supplement Facts (ingredients).
+   Each photo starts reading as soon as it is taken, so the results are usually ready by the time you tap Continue. */
+function scanSheet() {
+  const sl = {
+    front: { n: 1, t: 'Front of the bottle', d: 'Name and brand · optional', gen: 0 },
+    facts: { n: 2, t: 'Supplement Facts', d: 'Ingredients and amounts', gen: 0 },
+  };
+  let closed = false, going = false;
+  const ocrP = import('./ocr.js');
+  const urls = [];
+  const status = k => {
+    const s = sl[k];
+    if (!s.file) return { t: s.d };
+    if (s.err) return { t: s.err, warn: true };
+    if (!s.res) return { t: s.msg || 'Waiting…', busy: true };
+    if (k === 'front') { const i = s.res.ideas, b = [i.name, i.brand].filter(Boolean); return b.length ? { t: b.join(' · '), ok: true } : { t: 'Photo saved. No name found; you can type it.', ok: true }; }
+    const n = s.res.ingredients.length;
+    return n ? { t: `Found ${plural(n, 'ingredient')}`, ok: true } : { t: 'No ingredients found. Retake it closer and straight on, or continue.', warn: true };
+  };
+  const next = () => !sl.front.file && !sl.facts.file ? 'front' : !sl.facts.file ? 'facts' : null;
+  const slotHtml = k => {
+    const s = sl[k], st = status(k);
+    return `<div class="slot ${s.file ? 'has' : ''}" data-k="${k}">
+      <div class="sl-ph">${s.thumb ? `<img src="${s.thumb}" alt="">` : `<b>${s.n}</b>`}</div>
+      <div class="sl-t"><b>${s.t}</b><span class="${st.ok ? 'ok' : st.warn ? 'warn' : ''}">${st.ok ? '✓ ' : ''}${esc(st.t)}</span>${st.busy ? `<div class="progress"><i style="width:${Math.round((s.p || 0) * 100)}%"></i></div>` : ''}</div>
+      <div class="sl-b"><button class="btn sm ${next() === k ? '' : 'sec'}" data-cam ${going ? 'disabled' : ''} ${s.file ? 'aria-label="Retake"' : ''}>${ic('camera')}${s.file ? '' : 'Take'}</button><button class="btn sec sm" data-lib aria-label="Choose from your photos" ${going ? 'disabled' : ''}>${ic('image')}</button></div>
+    </div>`;
+  };
+  const paint = () => {
+    const box = $('#sc-slots'), go = $('#sc-go');
+    if (!box || closed) return;
+    box.innerHTML = slotHtml('front') + slotHtml('facts');
+    const any = sl.front.file || sl.facts.file;
+    go.disabled = !any || going;
+    go.className = 'btn' + (any && !sl.facts.file ? ' sec' : '');
+    go.textContent = going ? 'Reading labels…' : any && !sl.facts.file ? 'Continue without Supplement Facts' : 'Continue';
+  };
+  const progress = k => (p, msg) => {
+    const s = sl[k]; s.p = p; if (msg) s.msg = msg;
+    const el = $(`.slot[data-k=${k}]`); if (!el || closed) return;
+    const i = $('.progress i', el), t = $('.sl-t span', el);
+    if (i) i.style.width = Math.round(p * 100) + '%';
+    if (t && msg) t.textContent = msg;
+  };
+  const take = (k, file) => {
+    const s = sl[k], gen = ++s.gen;
+    const url = URL.createObjectURL(file); urls.push(url);
+    Object.assign(s, { file, thumb: url, res: null, err: null, p: 0, msg: 'Waiting…' });
+    paint();
+    s.job = ocrP.then(ocr => (k === 'front' ? ocr.readFront : ocr.readLabel)(file, progress(k)))
+      .then(r => { if (gen !== s.gen) return; s.res = r; s.thumb = r.face || (r.photo && URL.createObjectURL(r.photo)) || s.thumb; if (s.thumb.startsWith('blob:')) urls.push(s.thumb); })
+      .catch(e => { console.warn(e); if (gen !== s.gen) return; s.err = navigator.onLine === false ? 'The text reader needs internet the first time.' : 'Couldn’t read this photo. Retake it, or continue.'; })
+      .finally(() => { if (gen === s.gen) paint(); });
+  };
+  const go = async () => {
+    if (going || (!sl.front.file && !sl.facts.file)) return;
+    going = true; paint();
+    try {
+      await Promise.all([sl.front.job, sl.facts.job].map(j => j && j.catch(() => {})));
+      if (closed) return;
+      const ocr = await ocrP;
+      let front = sl.front.res, facts = sl.facts.res;
+      if (front && (front.parsed.ingredients.length >= 2 || C.looksLikeFacts(front.text)) && !(facts && facts.ingredients.length)) {
+        // A Supplement Facts panel in the first slot (or the two photos swapped): read it properly as the label.
+        const r = await ocr.readLabel(sl.front.file, progress('front')).catch(() => null);
+        if (closed) return;
+        if (r && r.ingredients.length) {
+          facts = r;
+          front = sl.facts.file ? await ocr.readFront(sl.facts.file).catch(() => null) : null;
+        }
+      } else {
+        // Keep the photos even when the reader failed.
+        if (!front && sl.front.file) front = await ocr.photoOnly(sl.front.file, true).then(r => ({ ...r, ideas: {}, parsed: { ingredients: [] }, text: '' })).catch(() => null);
+        if (!facts && sl.facts.file) facts = await ocr.photoOnly(sl.facts.file).then(r => ({ photo: r.photo, ingredients: [], text: '', failed: true })).catch(() => null);
+      }
+      if (closed) return;
+      finish(front, facts);
+    } finally { going = false; paint(); }
+  };
+  const finish = (front, facts) => {
+    const draft = { scanned: true };
+    if (facts) Object.assign(draft, facts, { photoBlob: facts.photo, rawText: facts.text });
+    else if (front && front.parsed.ingredients.length) {
+      const p = front.parsed;
+      Object.assign(draft, { servingSize: p.servingSize, form: p.form, rawText: front.text,
+        ingredients: p.ingredients.map(i => ({ ...i, check: i.check || 'Read from the front of the bottle. Check it against the Supplement Facts.' })) });
+    }
+    if (front) {
+      const id = front.ideas || {};
+      Object.assign(draft, { frontBlob: front.photo, face: front.face, ideas: id });
+      if (id.name) draft.name = id.name;
+      if (id.brand) draft.brand = id.brand;
+      if (draft.stock == null && id.count) draft.stock = id.count;
+      if (!facts && id.form) draft.form = id.form;
+    }
+    const ings = draft.ingredients || [], n = ings.length, flagged = ings.filter(i => i.check).length;
+    editSupp(null, draft);
+    toast(n ? `Found ${plural(n, 'ingredient')}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.`
+      : facts?.failed || (facts && !n) ? 'Couldn’t read the ingredients. Try Paste text (Live Text) or type them in.'
+        : 'Add the ingredients from the Supplement Facts, then save.', null, null, 6000);
+  };
+  sheet('Scan label', `<div id="sc-slots"></div>
+    <p class="tiny muted" style="margin:10px 2px 0">Fill the frame, hold the phone straight on, and avoid glare. Text is read on your phone; nothing is uploaded.</p>`, {
+    foot: `<button class="btn" id="sc-go" disabled>Continue</button>`,
+    onClose: () => { closed = true; setTimeout(() => urls.forEach(u => URL.revokeObjectURL(u)), 1000); },
+    onMount: () => {
+      paint();
+      $('#sc-slots').addEventListener('click', e => {
+        const b = e.target.closest('[data-cam],[data-lib]'); if (!b) return;
+        const k = b.closest('.slot').dataset.k;
+        pickPhoto(b.matches('[data-cam]') ? '#f-cam' : '#f-lib', f => take(k, f));
+      });
+      $('#sc-go').onclick = go;
+    },
+  });
 }
 function pasteSheet() {
   sheet('Paste label text', `
@@ -646,9 +741,13 @@ const NUTRIENT_NAMES = [...Object.keys(NUTRIENTS).filter(k => !NUTRIENTS[k].macr
 function editSupp(s, draft = {}) {
   const isNew = !s;
   const d = s ? JSON.parse(JSON.stringify({ name: s.name, brand: s.brand || '', form: s.form, servingSize: s.servingSize, ingredients: s.ingredients, stock: s.stock ?? '', notes: s.notes || '' }))
-    : { name: draft.name || '', brand: '', form: draft.form || 'capsule', servingSize: draft.servingSize || 1, ingredients: (draft.ingredients || []).map(i => ({ ...i })), stock: draft.stock ?? '', notes: '' };
+    : { name: draft.name || '', brand: draft.brand || '', form: draft.form || 'capsule', servingSize: draft.servingSize || 1, ingredients: (draft.ingredients || []).map(i => ({ ...i })), stock: draft.stock ?? '', notes: '' };
   if (!d.ingredients.length) d.ingredients.push({ name: '', amount: '', unit: 'mg' });
-  let photoBlob = draft.photoBlob || null, photoUrl = photoBlob ? URL.createObjectURL(photoBlob) : null;
+  // Two photos: the front of the bottle (also gives the list icon) and the Supplement Facts panel.
+  const ph = { front: { blob: draft.frontBlob || null }, facts: { blob: draft.photoBlob || null } };
+  for (const k in ph) ph[k].url = ph[k].blob ? URL.createObjectURL(ph[k].blob) : null;
+  let face = draft.face || null;
+  const ideas = draft.ideas || null;
   const rawText = draft.rawText || '';
   const ingRow = (i, idx) => {
     const u = C.normUnit(i.unit), units = [...new Set([...C.UNIT_CHOICES, u])];
@@ -658,12 +757,25 @@ function editSupp(s, draft = {}) {
       ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
       ${i.detail ? `<div class="idet">${esc(i.detail.length > 120 ? i.detail.slice(0, 117) + '…' : i.detail)}</div>` : ''}</div>`;
   };
-  const photoHtml = () => photoUrl ? `<img class="ph-thumb" id="s-ph" src="${photoUrl}" alt="Label photo" style="cursor:zoom-in">` : '';
+  const thumbs = () => ['front', 'facts'].map(k => {
+    const p = ph[k], what = k === 'front' ? 'front of the bottle' : 'Supplement Facts';
+    return p.url ? `<button class="pht" data-ph="${k}" aria-label="Photo of the ${what}"><img src="${p.url}" alt=""></button>`
+      : `<button class="pht add" data-ph="${k}" aria-label="Add a photo of the ${what}">${ic('camera')}<span>${k === 'front' ? 'Front' : 'Facts'}</span></button>`;
+  }).join('');
+  // Name/brand ideas read from the front of the bottle, offered as one-tap chips under each box.
+  const chips = (which, name, brand) => {
+    if (!ideas) return '';
+    const cur = [name, brand].map(x => String(x || '').trim().toLowerCase());
+    const list = (which === 'name' ? [...(ideas.names || []), ...(ideas.brands || [])] : ideas.brands || []).filter(t => !cur.includes(t.toLowerCase()));
+    return [...new Set(list)].slice(0, 3).map(t => `<button class="chip sm" data-idea="${which}">${esc(t)}</button>`).join('');
+  };
   const title = isNew ? (draft.scanned ? 'Check & save' : 'New supplement') : 'Edit supplement';
   sheet(title, `
-    <div style="display:flex;gap:12px;align-items:flex-start">${photoHtml()}<div style="flex:1">
+    <div class="sp-top"><div class="phs" id="s-phs">${thumbs()}</div><div style="flex:1;min-width:0">
       <input class="in" id="s-name" value="${esc(d.name)}" placeholder="Name, e.g. Vitamin D3 + K2" aria-label="Name" autocomplete="off" style="font-weight:650">
-      <input class="in" id="s-brand" value="${esc(d.brand)}" placeholder="Brand (optional)" aria-label="Brand" autocomplete="off" style="margin-top:6px"></div></div>
+      <div class="ideas" id="s-in-name">${chips('name', d.name, d.brand)}</div>
+      <input class="in" id="s-brand" value="${esc(d.brand)}" placeholder="Brand (optional)" aria-label="Brand" autocomplete="off" style="margin-top:6px">
+      <div class="ideas" id="s-in-brand">${chips('brand', d.name, d.brand)}</div></div></div>
     <div class="grid3" style="margin-top:4px">
       <div><label class="f">Form</label><select class="in" id="s-form">${FORM_LIST.map(f => `<option value="${f}" ${f === d.form ? 'selected' : ''}>${esc(formWord(f, 1))}</option>`).join('')}</select></div>
       <div><label class="f">Serving size</label><input class="in" id="s-ss" inputmode="decimal" value="${esc(d.servingSize)}" aria-label="Units per serving"></div>
@@ -674,10 +786,10 @@ function editSupp(s, draft = {}) {
     <label class="f">Notes</label><input class="in" id="s-notes" value="${esc(d.notes)}" placeholder="e.g. take with food" autocomplete="off">
     <p class="tiny muted" style="margin:10px 2px 0" id="s-explain"></p>
     ${rawText ? `<details class="more"><summary>Text read from the label</summary><textarea class="in" id="s-raw" rows="7" style="font-size:13px;margin-top:4px">${esc(rawText)}</textarea><button class="btn sec sm" id="s-reparse" style="margin-top:6px">Read this text again</button></details>` : ''}
-    ${!isNew ? `<div class="row-btns" style="margin-top:14px"><button class="btn sec sm" id="s-photo">${ic('camera')}${photoUrl || s.hasPhoto ? 'New photo' : 'Add photo'}</button><button class="btn sec sm" id="s-arch">${s.archived ? 'Unarchive' : 'Archive'}</button><button class="btn danger sm" id="s-del">Delete</button></div>` : ''}
+    ${!isNew ? `<div class="row-btns" style="margin-top:14px"><button class="btn sec sm" id="s-arch">${s.archived ? 'Unarchive' : 'Archive'}</button><button class="btn danger sm" id="s-del">Delete</button></div>` : ''}
     <datalist id="nutrients">${NUTRIENT_NAMES.map(n => `<option value="${esc(n)}">`).join('')}</datalist>`, {
     foot: `<button class="btn" id="s-save">${isNew ? 'Save supplement' : 'Save changes'}</button>`,
-    onClose: () => { if (photoUrl) setTimeout(() => URL.revokeObjectURL(photoUrl), 1000); },
+    onClose: () => setTimeout(() => { for (const k in ph) if (ph[k].url) URL.revokeObjectURL(ph[k].url); }, 1000),
     onMount: sh => {
       const tb = $('#s-ing');
       const sync = () => { d.ingredients = $$('.irw', tb).map(r => { const i = d.ingredients[+r.dataset.i] || {}; const name = $('[data-f=name]', r).value.trim(), amount = $('[data-f=amount]', r).value.trim().replace(',', '.'), unit = $('[data-f=unit]', r).value; const changed = name !== i.name || String(amount) !== String(i.amount) || unit !== C.normUnit(i.unit); return changed ? { name, amount, unit, detail: i.detail } : i; }); };
@@ -694,14 +806,33 @@ function editSupp(s, draft = {}) {
       tb.addEventListener('change', e => { if (e.target.matches('[data-f=name]')) { sync(); const idx = +e.target.closest('.irw').dataset.i; const keep = document.activeElement; redraw(); void keep; const next = $$('.irw', tb)[idx]; if (next) $('[data-f=amount]', next).focus(); } });
       $('#s-addi').onclick = () => { sync(); d.ingredients.push({ name: '', amount: '', unit: 'mg' }); redraw(); $$('.irw:last-child [data-f=name]', tb)[0].focus(); };
       if ($('#s-reparse')) $('#s-reparse').onclick = () => { const r = C.parseLabel($('#s-raw').value); if (!r.ingredients.length) return toast('No ingredients found in that text'); d.ingredients = r.ingredients; redraw(); $('#s-ss').value = r.servingSize; if (r.form) $('#s-form').value = r.form; if (!$('#s-name').value.trim()) $('#s-name').value = r.name; toast(`Read ${plural(r.ingredients.length, 'ingredient')}`); };
-      if ($('#s-ph')) $('#s-ph').onclick = () => showPhoto(photoUrl);
+      const phs = $('#s-phs');
+      const redrawChips = () => { const n = $('#s-name').value, b = $('#s-brand').value; $('#s-in-name').innerHTML = chips('name', n, b); $('#s-in-brand').innerHTML = chips('brand', n, b); };
+      $('.sp-top', sh).addEventListener('click', e => { const c = e.target.closest('[data-idea]'); if (!c) return; $(c.dataset.idea === 'name' ? '#s-name' : '#s-brand').value = c.textContent; redrawChips(); });
+      const photoKey = k => k === 'front' ? s.id + ':front' : s.id;
+      const addPhoto = k => pickPhoto('#f-lib', async f => {
+        try {
+          const r = await (await import('./ocr.js')).photoOnly(f, k === 'front');
+          if (!isNew) {
+            await store.photos.put(photoKey(k), r.photo);
+            if (k === 'front') Object.assign(s, { hasFront: true, face: r.face }); else s.hasPhoto = true;
+            save(); render();
+          }
+          if (k === 'front') face = r.face;
+          if (ph[k].url) URL.revokeObjectURL(ph[k].url);
+          ph[k] = { blob: r.photo, url: URL.createObjectURL(r.photo) };
+          if (phs.isConnected) phs.innerHTML = thumbs();
+          toast(isNew ? 'Photo added' : 'Photo saved');
+        } catch (e) { toast('Couldn’t use that photo'); }
+      });
+      phs.onclick = e => { const b = e.target.closest('[data-ph]'); if (!b) return; const k = b.dataset.ph; if (ph[k].url) showPhoto(ph[k].url, () => addPhoto(k)); else addPhoto(k); };
       if (!isNew) {
-        if (s.hasPhoto && !photoUrl) store.photos.get(s.id).then(b => { if (b && $('#s-name')) { photoUrl = URL.createObjectURL(b); const wrap = $('#s-name').parentElement.parentElement; wrap.insertAdjacentHTML('afterbegin', photoHtml()); $('#s-ph').onclick = () => showPhoto(photoUrl); } });
+        for (const k of ['front', 'facts']) if ((k === 'front' ? s.hasFront : s.hasPhoto) && !ph[k].url) store.photos.get(photoKey(k)).then(b => {
+          if (!b || !phs.isConnected || ph[k].url) return;
+          ph[k] = { blob: b, url: URL.createObjectURL(b) }; phs.innerHTML = thumbs();
+        }).catch(() => {});
         $('#s-arch').onclick = () => { s.archived = !s.archived; save(); closeSheet(); render(); toast(s.archived ? `${s.name} archived. History kept; hidden from Today.` : `${s.name} restored`); };
         $('#s-del').onclick = () => deleteSupp(s);
-        $('#s-photo').onclick = () => pickPhoto('#f-lib', async f => {
-          try { const ocr = await import('./ocr.js'); const { img, url } = await ocr.loadImage(f); const b = await ocr.toJpeg(img); URL.revokeObjectURL(url); await store.photos.put(s.id, b); s.hasPhoto = true; save(); closeSheet(); editSupp(s); toast('Photo saved'); } catch (e) { toast('Couldn’t use that photo'); }
-        });
       }
       $('#s-save').onclick = async () => {
         sync();
@@ -715,8 +846,9 @@ function editSupp(s, draft = {}) {
         if (isNew || String(obj.stock) !== String(s.stock ?? '')) obj.stockAt = Date.now();
         if (isNew) {
           const id = C.uid();
-          S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!photoBlob });
-          if (photoBlob) store.photos.put(id, photoBlob).catch(() => {});
+          S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!ph.facts.blob, ...(ph.front.blob ? { hasFront: true, face } : {}) });
+          if (ph.facts.blob) store.photos.put(id, ph.facts.blob).catch(() => {});
+          if (ph.front.blob) store.photos.put(id + ':front', ph.front.blob).catch(() => {});
         } else {
           const changed = JSON.stringify(ings) !== JSON.stringify(C.ingList(s).map(i => ({ name: i.name, amount: +i.amount, unit: C.normUnit(i.unit) }))) || obj.servingSize !== s.servingSize;
           const used = S.logs.some(l => l.items.some(it => it.s === s.id));
@@ -735,11 +867,11 @@ function editSupp(s, draft = {}) {
     },
   });
 }
-function showPhoto(url) {
+function showPhoto(url, onReplace) {
   if (!url) return;
-  const w = document.createElement('div'); w.id = 'dialog-wrap'; w.style.padding = '10px';
-  w.innerHTML = `<img src="${url}" alt="Label photo" style="max-width:100%;max-height:92vh;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.4)">`;
-  w.onclick = () => w.remove();
+  const w = document.createElement('div'); w.id = 'dialog-wrap'; w.className = 'pv';
+  w.innerHTML = `<img src="${url}" alt="Label photo">${onReplace ? `<div class="pv-b"><button class="btn sec" data-r>${ic('camera')}Replace</button><button class="btn" data-c>Done</button></div>` : ''}`;
+  w.onclick = e => { w.remove(); if (e.target.closest('[data-r]')) onReplace(); };
   document.body.appendChild(w);
 }
 async function deleteSupp(s) {
@@ -755,7 +887,7 @@ async function deleteSupp(s) {
   for (const r of S.routines) delete r.items[s.id];
   S.routines = S.routines.filter(r => Object.keys(r.items).length);
   delete qty[s.id];
-  store.photos.del(s.id);
+  store.photos.del(s.id); store.photos.del(s.id + ':front');
   save(); closeSheet(); render(); toast(`${s.name} deleted`);
 }
 
