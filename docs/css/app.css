@@ -59,6 +59,7 @@ svg.i { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-widt
 .banner > div { flex: 1; }
 .banner .x { flex: none; width: 28px; height: 28px; display: grid; place-items: center; color: var(--faint); font-size: 21px; line-height: 1; border-radius: 50%; }
 .banner.warn { background: var(--warn-soft); color: var(--warn); box-shadow: none; }
+.banner.demo { background: var(--acc-soft); color: var(--acc-text); box-shadow: none; }
 .banner .link { color: inherit; text-decoration: underline; font-weight: 700; }
 /* cards & lists */
 .card { background: var(--card); border-radius: var(--r); box-shadow: var(--shadow); padding: 12px 14px; margin-bottom: 12px; }
@@ -82,7 +83,7 @@ svg.i { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-widt
 .row .main { flex: 1; padding: 9px 0; cursor: pointer; }
 .row .nm { font-weight: 650; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row .sub { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
-.row .sub .ok { color: var(--good); font-weight: 650; }
+.row .sub .ok { color: var(--good); font-weight: 650; font-size: inherit; text-decoration: underline dotted; text-underline-offset: 3px; padding: 2px 0; }
 .row .sub .low { color: var(--warn); font-weight: 650; }
 .step { display: flex; align-items: center; flex: none; }
 .step button { width: 42px; height: 42px; border-radius: 50%; display: grid; place-items: center; font-size: 25px; font-weight: 500; line-height: 1; }
@@ -171,6 +172,9 @@ svg.chart .dot { fill: var(--acc); }
 .entry + .entry::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; border-top: 1px solid var(--line); }
 .entry .t { font-weight: 700; font-size: 14.5px; width: 64px; flex: none; font-variant-numeric: tabular-nums; padding-top: 1px; }
 .entry .d { flex: 1; font-size: 14.5px; }
+.entry .chev { flex: none; align-self: center; color: var(--faint); margin-right: -2px; }
+.entry .chev svg.i { width: 17px; height: 17px; display: block; }
+.entry:active { background: var(--fill); }
 .tag { display: inline-block; background: var(--fill); border-radius: 7px; padding: 2px 7px; margin: 1px 4px 2px 0; font-size: 13.5px; font-weight: 550; }
 .tag.feel { background: var(--warn-soft); color: var(--warn); }
 

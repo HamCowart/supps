@@ -1,5 +1,5 @@
 /* Offline support. The app shell is cached per version; the label reader (ocr/) is cached on first use. */
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const SHELL_CACHE = 'supps-shell-' + VERSION;
 const OCR_CACHE = 'supps-ocr-7.0.0';
 const SHELL = [

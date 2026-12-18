@@ -906,6 +906,44 @@ export function textSummary(S, st, opts = {}) {
   return L.join('\n');
 }
 
+/* ------------------------------------------------------------ sample data */
+// When an id was made: ids from uid() start with the creation time in base 36.
+export const idTime = id => { const t = parseInt(String(id || '').slice(0, 8), 36); return t > 1.5e12 && t < 3e12 ? t : 0; };
+// Sample items are marked demo:true. Sample data loaded before that marking is recognised by its ids,
+// which were all made in the same moment as the 'Sample Brand' supplements.
+export function sampleMarker(S) {
+  if (!S.demo) return null;
+  const t = S.supps.filter(s => s.brand === 'Sample Brand').map(s => idTime(s.id) || s.created || 0).filter(Boolean);
+  return t.length ? Math.min(...t) : null;
+}
+export function isSample(x, t0) {
+  if (!x) return false;
+  if (x.demo) return true;
+  if (t0 == null) return false;
+  const c = idTime(x.id);
+  return !!c && Math.abs(c - t0) < 10000;
+}
+export function sampleCounts(S) {
+  const t0 = sampleMarker(S), n = a => (a || []).filter(x => isSample(x, t0)).length;
+  return { supps: n(S.supps), logs: n(S.logs), checkins: n(S.checkins), routines: n(S.routines) };
+}
+export const hasSampleData = S => Object.values(sampleCounts(S)).some(Boolean);
+/* Removes sample supplements, logs, check-ins and routines; keeps everything the person entered.
+   Their own logs that included a sample supplement keep their other items. */
+export function removeSampleData(S) {
+  const t0 = sampleMarker(S);
+  const gone = new Set(S.supps.filter(s => isSample(s, t0)).map(s => s.id));
+  const out = { ...S };
+  out.supps = S.supps.filter(s => !gone.has(s.id));
+  out.logs = S.logs.filter(l => !isSample(l, t0)).map(l => ({ ...l, items: l.items.filter(i => !gone.has(i.s)) })).filter(l => l.items.length);
+  out.checkins = (S.checkins || []).filter(c => !isSample(c, t0));
+  out.routines = (S.routines || []).filter(r => !isSample(r, t0))
+    .map(r => ({ ...r, items: Object.fromEntries(Object.entries(r.items).filter(([k]) => !gone.has(k))) }))
+    .filter(r => Object.keys(r.items).length);
+  delete out.demo;
+  return { S: out, removed: [...gone] };
+}
+
 /* ------------------------------------------------------------ state */
 export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], settings: { lastBackup: 0 } });
 export function migrate(d) {

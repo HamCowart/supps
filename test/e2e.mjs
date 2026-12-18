@@ -29,7 +29,7 @@ page.on('download', d => downloads.push(d));
 
 await page.goto(BASE);
 await step('boot (empty state)', async () => { await page.waitForSelector('#e-demo', { timeout: 8000 }); await shot(page, '01-empty'); });
-await step('sample data', async () => { await tap('#e-demo'); await page.waitForSelector('#ql .row'); await page.waitForTimeout(400); await shot(page, '02-today'); });
+await step('sample data', async () => { await tap('#e-demo'); await page.waitForSelector('#ql .row'); await page.waitForSelector('#dm-rm'); await page.waitForTimeout(400); await shot(page, '02-today'); });
 await step('select by tapping name and +', async () => {
   const rows = page.locator('#ql .row');
   await rows.nth(0).locator('.main').tap();
@@ -51,7 +51,11 @@ await step('history', async () => { await tap('#tabs [data-tab=history]'); await
 await step('edit log entry', async () => { const e = page.locator('[data-log]').first(); if (await e.count()) { await e.tap(); await page.waitForSelector('#es'); await shot(page, '16-edit-log'); await tap('#es'); } });
 await step('supplements', async () => { await tap('#tabs [data-tab=supps]'); await page.waitForSelector('#sl'); await shot(page, '17-supps'); });
 await step('edit supplement', async () => { await page.locator('#sl .row').first().tap(); await page.waitForSelector('#s-save'); await shot(page, '18-edit-supp'); await tap('#sheet [data-close]'); });
-await step('add sheet', async () => { await tap('#b-add'); await page.waitForSelector('#a-paste'); await shot(page, '19-add'); });
+await step('add sheet', async () => {
+  await tap('#b-add'); await page.waitForSelector('#dialog'); await shot(page, '19a-sample-prompt');
+  await page.locator('#dialog [data-i="1"]').tap(); // keep it for now
+  await page.waitForSelector('#a-paste'); await shot(page, '19-add');
+});
 const LABEL = `Supplement Facts
 Serving Size 2 Capsules
 Servings Per Container 30
@@ -65,6 +69,18 @@ Ashwagandha root extract 300 mg †
 † Daily Value not established.`;
 await step('paste text → review', async () => { await tap('#a-paste'); await page.waitForSelector('#pt'); await page.fill('#pt', LABEL); await shot(page, '20-paste'); await tap('#pr'); await page.waitForSelector('#s-save'); await page.waitForTimeout(300); await shot(page, '21-review'); const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('ingredients ' + n); });
 await step('save pasted supplement', async () => { await tap('#s-save'); await page.waitForTimeout(300); const s = await page.evaluate(() => window.__supps.S.supps.at(-1)); if (!s || s.ingredients.length !== 5 || s.servingSize !== 2) throw new Error(JSON.stringify(s)); console.log('     saved as', s.name, s.ingredients.map(i => `${i.name}=${i.amount}${i.unit}`).join('; ')); });
+await step('edit and delete an entry from Today', async () => {
+  await tap('#tabs [data-tab=log]'); await page.waitForSelector('#tl [data-log]');
+  await shot(page, '32-today-entries');
+  const n0 = await page.evaluate(() => window.__supps.S.logs.length);
+  await page.locator('#tl [data-log]').first().tap(); await page.waitForSelector('#ed'); await shot(page, '33-edit-entry');
+  await tap('#ed'); await page.waitForSelector('#dialog'); await page.locator('#dialog [data-i="0"]').tap();
+  await page.waitForTimeout(200);
+  const n1 = await page.evaluate(() => window.__supps.S.logs.length); if (n1 !== n0 - 1) throw new Error(`logs ${n0} -> ${n1}`);
+  await page.locator('#toast button').tap(); await page.waitForTimeout(200);
+  const n2 = await page.evaluate(() => window.__supps.S.logs.length); if (n2 !== n0) throw new Error('undo failed ' + n2);
+  await page.locator('#ql .row [data-edit]').first().tap(); await page.waitForSelector('#ed'); await tap('#sheet [data-close]');
+});
 await step('stock drops on log, Undo restores it', async () => {
   await tap('#tabs [data-tab=log]');
   const id = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Zinc').id);
@@ -181,7 +197,17 @@ await step('backup → erase → restore', async () => {
   const photos = await page.evaluate(() => window.__supps.store.photos.keys());
   console.log('     restored', JSON.stringify(after), 'photos', photos.length);
 });
-await step('reload keeps data', async () => { await page.reload(); await page.waitForSelector('#ql .row'); const n = await page.evaluate(() => window.__supps.S.logs.length); if (n < 10) throw new Error('logs ' + n); });
+await step('remove sample data keeps own supplements', async () => {
+  await tap('#tabs [data-tab=log]'); await page.waitForSelector('#dm-rm');
+  const own = await page.evaluate(() => window.__supps.S.supps.filter(s => !s.demo).map(s => s.name));
+  await tap('#dm-rm'); await page.waitForSelector('#dialog'); await shot(page, '34-remove-sample');
+  await page.locator('#dialog [data-i="0"]').tap(); await page.waitForTimeout(300);
+  const left = await page.evaluate(() => ({ names: window.__supps.S.supps.map(s => s.name), logs: window.__supps.S.logs.length, demo: window.__supps.S.demo, banner: !!document.querySelector('#dm-rm') }));
+  if (JSON.stringify(left.names) !== JSON.stringify(own) || left.banner || left.demo) throw new Error(JSON.stringify(left));
+  console.log('     kept', left.names.join(', '), '|', left.logs, 'own log entries');
+  await shot(page, '35-after-remove');
+});
+await step('reload keeps data', async () => { const n0 = await page.evaluate(() => window.__supps.S.supps.length); await page.reload(); await page.waitForSelector('#ql .row'); const n = await page.evaluate(() => window.__supps.S.supps.length); if (n !== n0) throw new Error('supps ' + n0 + ' -> ' + n); });
 await step('works offline (app + label reader)', async () => {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await ctx.setOffline(true);

@@ -53,9 +53,9 @@ $$('#tabs button').forEach(b => b.onclick = () => { if (tab === b.dataset.tab) $
 /* ================================================================ LOG */
 const todayLogs = () => S.logs.filter(l => dayKey(l.ts) === dayKey(Date.now()));
 function takenToday(id) {
-  let n = 0, last = 0;
-  for (const l of todayLogs()) for (const it of l.items) if (it.s === id) { n += it.q; if (l.ts > last) last = l.ts; }
-  return n ? { n, last } : null;
+  let n = 0, last = 0, lastId = null;
+  for (const l of todayLogs()) for (const it of l.items) if (it.s === id) { n += it.q; if (l.ts > last) { last = l.ts; lastId = l.id; } }
+  return n ? { n, last, lastId } : null;
 }
 function daysLeft(s) {
   if (s.stock === '' || s.stock == null) return null;
@@ -100,11 +100,15 @@ function renderLog() {
   v.innerHTML = banners() +
     `<div class="chips" role="toolbar" aria-label="Routines">${chips}</div>` +
     (acts.length > 10 ? `<input class="search" id="q" type="search" placeholder="Search ${acts.length} supplements" value="${esc(search)}" autocomplete="off">` : '') +
-    `<div class="list" id="ql" role="list"></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">Tap a name to check it · +/− for amount · tap the number to type it</p>`;
+    `<div class="list" id="ql" role="list"></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">Tap a name to check it · +/− for amount · tap the number to type it</p>` +
+    (() => { const ev = dayEvents(dayKey(Date.now())); return ev.length ? `<div class="sec-h"><span>Logged today</span><span>tap an entry to edit or delete</span></div><div class="list" id="tl">${ev.map(entryHtml).join('')}</div>` : ''; })();
   bindBanner();
+  bindEntries(v);
   drawRows();
   const list = $('#ql');
   list.onclick = e => {
+    const ed = e.target.closest('[data-edit]');
+    if (ed) return editLog(S.logs.find(l => l.id === ed.dataset.edit));
     const row = e.target.closest('.row'); if (!row) return;
     const id = row.dataset.id;
     if (e.target.closest('.q')) return pickQty(id);
@@ -127,7 +131,7 @@ function renderLog() {
 function rowHtml(s) {
   const n = qty[s.id] || 0, tt = takenToday(s.id), dl = daysLeft(s);
   const bits = [];
-  if (tt) bits.push(`<span class="ok">✓ ${tt.n > 1 ? `${fmtNum(tt.n)} · ` : ''}${esc(fmtTime(tt.last))}</span>`);
+  if (tt) bits.push(`<button class="ok" data-edit="${esc(tt.lastId)}" aria-label="Edit or delete today's entry for ${esc(s.name)}">✓ ${tt.n > 1 ? `${fmtNum(tt.n)} · ` : ''}${esc(fmtTime(tt.last))}</button>`);
   if (dl != null && dl <= 7) bits.push(`<span class="low">${dl <= 0 ? 'Out of stock?' : `~${dl} day${dl === 1 ? '' : 's'} left`}</span>`);
   if (!tt) bits.push(esc(s.brand ? s.brand : ingSummary(s)));
   return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${bits.filter(Boolean).join(' · ') || esc(formWord(s.form, 1))}</div></div>
@@ -275,10 +279,26 @@ function backupBanner() {
   if (S.demo || S.logs.length < 20 || Date.now() - last < 30 * DAY || Date.now() < snooze) return '';
   return `<div class="banner warn" id="bn-bak"><span class="bi">${ic('save')}</span><div><b>${last ? `Last backup ${esc(fmtDay(last))}.` : 'No backup yet.'}</b> <button class="link" id="bk-now">Back up now</button></div><button class="x" data-x="backupSnooze" aria-label="Remind me later">×</button></div>`;
 }
-const banners = () => installBanner() || backupBanner();
+function demoBanner() {
+  if (!C.hasSampleData(S)) return '';
+  return `<div class="banner demo" id="bn-demo"><span class="bi">${ic('info')}</span><div><b>You're seeing sample data.</b> <button class="link" id="dm-rm">Remove sample data</button></div></div>`;
+}
+const banners = () => installBanner() + (demoBanner() || backupBanner());
+async function removeSample(skipConfirm) {
+  const n = C.sampleCounts(S);
+  const parts = [n.supps && plural(n.supps, 'supplement'), n.logs && plural(n.logs, 'log entry', 'log entries'), n.checkins && plural(n.checkins, 'check-in'), n.routines && plural(n.routines, 'routine')].filter(Boolean);
+  if (!skipConfirm && !(await confirmBox('Remove sample data?', `This removes the sample's ${parts.join(', ')}. Anything you added yourself stays.`, 'Remove sample data', true))) return false;
+  const { S: out, removed } = C.removeSampleData(S);
+  S = out;
+  for (const id of removed) { delete qty[id]; store.photos.del(id); }
+  activeRoutine = null; orderCache = null;
+  save(); closeSheet(); render(); toast('Sample data removed');
+  return true;
+}
 function bindBanner() {
   $$('.banner [data-x]').forEach(b => b.onclick = () => { const k = b.dataset.x; S.settings[k] = k === 'backupSnooze' ? Date.now() + 14 * DAY : true; save(); b.closest('.banner').remove(); });
   if ($('#bk-now')) $('#bk-now').onclick = exportBackup;
+  if ($('#dm-rm')) $('#dm-rm').onclick = () => removeSample();
 }
 
 /* ================================================================ CHECK-IN */
@@ -291,7 +311,7 @@ function openCheckin(existing) {
     ${ms.map(m => `<div class="srow"><span class="sl">${esc(m.l)}${m.low ? '<small>lower is better</small>' : ''}</span><div class="scale" data-k="${esc(m.k)}">${[1, 2, 3, 4, 5].map(n => `<button class="${c[m.k] === n ? 'on' : ''}" data-n="${n}" aria-label="${esc(m.l)} ${n}">${n}</button>`).join('')}</div></div>`).join('')}
     <label class="f">Notes or symptoms</label><textarea class="in" id="cn" rows="2" placeholder="e.g. headache after lunch, slept 6 hours">${esc(c.note || '')}</textarea>
     <label class="f">When</label><input class="in" type="datetime-local" id="ct" value="${local(c.ts)}">
-    <div style="display:flex;justify-content:space-between;margin-top:10px">${existing ? '<button class="link" id="cdel" style="color:var(--bad)">Delete check-in</button>' : '<span></span>'}<button class="link" id="cm">Change what you rate</button></div>`, {
+    <div style="display:flex;justify-content:space-between;margin-top:10px">${existing ? `<button class="btn danger sm" id="cdel">${ic('trash')}Delete</button>` : '<span></span>'}<button class="link" id="cm">Change what you rate</button></div>`, {
     foot: `<button class="btn" id="cs">${existing ? 'Save changes' : 'Save check-in'}</button>`,
     onMount: sh => {
       $$('.scale', sh).forEach(sc => sc.onclick = e => {
@@ -349,7 +369,7 @@ function renderStats() {
   const ul = ins.filter(x => x.kind === 'ul'), ov = ins.filter(x => x.kind === 'overlap');
   const avgUnits = st.unitsPerDay.reduce((a, b) => a + b, 0) / st.N;
   const ings = st.ings;
-  v.innerHTML = `
+  v.innerHTML = demoBanner() + `
     <div class="seg" role="tablist">${RANGES.map(([d, l]) => `<button data-r="${d}" class="${d === statDays ? 'on' : ''}" role="tab" aria-selected="${d === statDays}">${l}</button>`).join('')}</div>
     <div class="kpis">
       <div class="kpi"><b>${st.daysLogged}<span style="display:inline;font-size:13px;color:var(--muted)">/${st.N}</span></b><span>days logged</span></div>
@@ -373,6 +393,7 @@ function renderStats() {
     <div class="card"><h3>Units taken per day</h3>${barChart(st.unitsPerDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'] })}</div>
     ${feelCard(st)}`;
   $$('[data-r]', v).forEach(b => b.onclick = () => { statDays = +b.dataset.r; renderStats(); });
+  bindBanner();
   $$('.ing[data-k]', v).forEach(r => r.onclick = () => ingDetail(st, st.ings.find(i => i.k === r.dataset.k)));
   if ($('#b-cmp')) $('#b-cmp').onclick = () => compareSheet(st);
   if ($('#b-feel2')) $('#b-feel2').onclick = () => openCheckin();
@@ -418,6 +439,21 @@ function compareSheet(st) {
     <div class="card">${rows.slice(0, 30).map(fmtRow).join('') || '<p class="small muted" style="margin:0">Not enough check-ins yet. Keep rating how you feel and check back in a week or two.</p>'}</div>`);
 }
 
+/* ---------- entries (logs + check-ins) for a day, shared by Today and History ---------- */
+function dayEvents(k) {
+  return [...S.logs.filter(l => dayKey(l.ts) === k).map(l => ({ t: 'l', ts: l.ts, l })), ...S.checkins.filter(c => dayKey(c.ts) === k).map(c => ({ t: 'c', ts: c.ts, c }))].sort((a, b) => a.ts - b.ts);
+}
+function entryHtml(e) {
+  const ms = C.metricsOf(S), pen = `<span class="chev" aria-hidden="true">${ic('edit')}</span>`;
+  return e.t === 'l'
+    ? `<div class="entry" role="button" tabindex="0" data-log="${esc(e.l.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} entry"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div>${pen}</div>`
+    : `<div class="entry" role="button" tabindex="0" data-ck="${esc(e.c.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} check-in"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${ms.filter(m => e.c[m.k]).map(m => `<span class="tag feel">${esc(m.l)} ${e.c[m.k]}</span>`).join('')}${e.c.note ? `<div class="small muted" style="margin-top:2px">${esc(e.c.note)}</div>` : ''}</div>${pen}</div>`;
+}
+function bindEntries(root) {
+  $$('[data-log]', root).forEach(r => r.onclick = () => editLog(S.logs.find(l => l.id === r.dataset.log)));
+  $$('[data-ck]', root).forEach(r => r.onclick = () => openCheckin(S.checkins.find(c => c.id === r.dataset.ck)));
+}
+
 /* ================================================================ HISTORY */
 function renderHistory() {
   const now = new Date();
@@ -441,7 +477,7 @@ function renderHistory() {
   }
   const mName = first.toLocaleDateString([], { month: 'long', year: 'numeric' });
   const dayTs = C.parseDayKey(selDay);
-  const ev = [...S.logs.filter(l => dayKey(l.ts) === selDay).map(l => ({ t: 'l', ts: l.ts, l })), ...S.checkins.filter(c => dayKey(c.ts) === selDay).map(c => ({ t: 'c', ts: c.ts, c }))].sort((a, b) => a.ts - b.ts);
+  const ev = dayEvents(selDay);
   const dayLogs = ev.filter(e => e.t === 'l').map(e => e.l);
   const ms = C.metricsOf(S);
   v.innerHTML = `
@@ -449,17 +485,14 @@ function renderHistory() {
       <div class="cal" id="cal">${cells}</div><div class="cal-k"><span><i class="kd"></i>supplements logged</span><span><i class="kc"></i>check-in</span></div></div>
     <div class="sec-h"><span style="color:var(--ink);font-size:17px">${esc(fmtDay(dayTs) === 'Today' || fmtDay(dayTs) === 'Yesterday' ? fmtDay(dayTs) + ', ' + C.fmtDate(dayTs, { year: false }) : longDate(dayTs))}</span>
       <span>${dayLogs.length ? plural(dayLogs.reduce((a, l) => a + C.logUnits(l), 0), 'unit') : ''}</span></div>
-    ${ev.length ? `<div class="list">${ev.map(e => e.t === 'l'
-      ? `<div class="entry" data-log="${esc(e.l.id)}"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div></div>`
-      : `<div class="entry" data-ck="${esc(e.c.id)}"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${ms.filter(m => e.c[m.k]).map(m => `<span class="tag feel">${esc(m.l)} ${e.c[m.k]}</span>`).join('')}${e.c.note ? `<div class="small muted" style="margin-top:2px">${esc(e.c.note)}</div>` : ''}</div></div>`).join('')}</div>`
+    ${ev.length ? `<div class="list">${ev.map(entryHtml).join('')}</div><p class="tiny muted" style="margin:6px 4px 0">Tap an entry to edit or delete it.</p>`
       : `<div class="card small muted" style="text-align:center">Nothing logged ${selDay === todayK ? 'today yet' : 'this day'}.</div>`}
     <div class="row-btns" style="margin-top:10px">${selDay <= todayK ? `<button class="btn sec sm" id="h-add">${ic('plus')}Log for this day</button>` : ''}<button class="btn sec sm" id="h-feel">${ic('smile')}Check-in</button></div>
     ${dayLogs.length ? `<details class="more" style="margin-top:10px"><summary>Ingredient totals for this day</summary><div class="card" id="h-tot"></div></details>` : ''}`;
   $('#cm-p').onclick = () => { calMonth = calMonth.m ? { y: calMonth.y, m: calMonth.m - 1 } : { y: calMonth.y - 1, m: 11 }; renderHistory(); };
   $('#cm-n').onclick = () => { calMonth = calMonth.m < 11 ? { y: calMonth.y, m: calMonth.m + 1 } : { y: calMonth.y + 1, m: 0 }; renderHistory(); };
   $('#cal').onclick = e => { const b = e.target.closest('[data-day]'); if (b) { selDay = b.dataset.day; renderHistory(); } };
-  $$('[data-log]', v).forEach(r => r.onclick = () => editLog(S.logs.find(l => l.id === r.dataset.log)));
-  $$('[data-ck]', v).forEach(r => r.onclick = () => openCheckin(S.checkins.find(c => c.id === r.dataset.ck)));
+  bindEntries(v);
   if ($('#h-add')) $('#h-add').onclick = () => {
     if (selDay !== todayK) { const d = new Date(dayTs), n = new Date(); d.setHours(n.getHours(), n.getMinutes(), 0, 0); logWhen = d.getTime(); }
     go('log'); if (logWhen) toast(`Logging for ${fmtDay(logWhen)}. Change the time with the clock button.`);
@@ -472,6 +505,23 @@ function renderHistory() {
     $('#h-tot').innerHTML = st.ings.map(i => `<div class="kv"><span>${esc(i.key)}${i.overUL ? '<span class="flag">UL</span>' : ''}</span><span><b>${esc(C.fmtAmount(i.total, i.unit))}</b>${i.dvPct != null ? ` <span class="muted small">${fmtNum(i.dvPct, 0)}%</span>` : ''}</span></div>`).join('') || '<span class="muted small">No ingredient data.</span>';
   };
 }
+const stockTracked = s => !!s && s.stock !== '' && s.stock != null;
+// Keep the bottle count in step when an entry is changed or deleted, unless the count was re-entered after the entry was logged.
+function adjustStock(sid, delta, l) {
+  const s = byId(sid);
+  if (!stockTracked(s) || !delta) return;
+  const made = C.idTime(l && l.id);
+  if (made && s.stockAt && made < s.stockAt) return;
+  s.stock = Math.max(0, Math.round((+s.stock + delta) * 100) / 100);
+}
+async function deleteLog(l) {
+  if (!(await confirmBox('Delete this entry?', `${fmtDay(l.ts)} ${fmtTime(l.ts)}: ${l.items.map(i => `${byId(i.s)?.name || '(removed)'} ×${fmtNum(i.q)}`).join(', ')}`, 'Delete', true))) return false;
+  S.logs = S.logs.filter(x => x !== l);
+  for (const it of l.items) adjustStock(it.s, it.q, l);
+  save(); closeSheet(); render();
+  toast('Entry deleted', 'Undo', () => { S.logs.push(l); for (const it of l.items) adjustStock(it.s, -it.q, l); save(); render(); }, 5000);
+  return true;
+}
 function editLog(l) {
   if (!l) return;
   const q = Object.fromEntries(l.items.map(i => [i.s, i.q]));
@@ -483,18 +533,20 @@ function editLog(l) {
     <label class="f">What you took</label><div class="list" id="el">${draw()}</div>
     ${others().length ? `<select class="in" id="eadd" style="margin-top:8px"><option value="">＋ Add another supplement…</option>${others().map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select>` : ''}
     <label class="f">Note</label><input class="in" id="en" value="${esc(l.note || '')}" placeholder="optional, e.g. with breakfast">
-    <button class="link" id="ed" style="color:var(--bad);margin-top:14px">Delete this entry</button>`, {
+    <button class="btn danger sm" id="ed" style="margin-top:16px;width:100%">${ic('trash')}Delete this entry</button>`, {
     foot: '<button class="btn" id="es">Save changes</button>',
     onMount: () => {
       $('#el').onclick = e => { const b = e.target.closest('[data-d]'); if (!b) return; const row = b.closest('.row'), id = row.dataset.id; q[id] = Math.max(0, (q[id] || 0) + +b.dataset.d); row.classList.toggle('sel', !!q[id]); $('.q', row).textContent = fmtNum(q[id]); };
       if ($('#eadd')) $('#eadd').onchange = e => { const id = e.target.value; if (!id) return; q[id] = 1; $('#el').innerHTML = draw(); e.target.querySelector(`option[value="${CSS.escape(id)}"]`).remove(); e.target.value = ''; };
       $('#es').onclick = () => {
         const items = Object.entries(q).filter(([, n]) => n > 0).map(([s, n]) => ({ s, q: n }));
-        if (!items.length) return toast('Nothing selected. Use “Delete this entry” instead.');
+        if (!items.length) return deleteLog(l);
+        const before = Object.fromEntries(l.items.map(i => [i.s, i.q]));
+        for (const id of new Set([...Object.keys(before), ...items.map(i => i.s)])) adjustStock(id, (before[id] || 0) - ((items.find(i => i.s === id) || {}).q || 0), l);
         l.items = items; l.ts = new Date($('#et').value).getTime() || l.ts; l.note = $('#en').value.trim() || undefined;
         save(); closeSheet(); render(); toast('Entry updated');
       };
-      $('#ed').onclick = async () => { if (await confirmBox('Delete this entry?', 'This can’t be undone.', 'Delete', true)) { S.logs = S.logs.filter(x => x !== l); save(); closeSheet(); render(); toast('Entry deleted'); } };
+      $('#ed').onclick = () => deleteLog(l);
     },
   });
 }
@@ -515,7 +567,7 @@ function renderSupps() {
       <div class="small muted" style="text-align:right;flex:none;padding-right:6px">${s.stock !== '' && s.stock != null ? `${fmtNum(+s.stock)} left${dl != null ? `<br><span class="${dl <= 7 ? 'bold' : ''}" style="${dl <= 7 ? 'color:var(--warn)' : ''}">~${dl} days</span>` : ''}` : ''}</div></div>`;
   };
   const act = active().sort((a, b) => a.name.localeCompare(b.name)), arch = S.supps.filter(s => s.archived).sort((a, b) => a.name.localeCompare(b.name));
-  v.innerHTML = backupBanner() + `<div class="list" id="sl">${act.map(row).join('')}</div>
+  v.innerHTML = (demoBanner() || backupBanner()) + `<div class="list" id="sl">${act.map(row).join('')}</div>
     ${arch.length ? `<details class="more" style="margin-top:12px"><summary>Archived (${arch.length})</summary><div class="list" id="sl2">${arch.map(row).join('')}</div></details>` : ''}
     <div class="menu" style="margin-top:14px"><button id="s-rt"><span class="ic">${ic('repeat')}</span><span><b>Routines</b><small>${S.routines.length ? esc(S.routines.map(r => r.name).join(', ')) : 'Fill in your usual stack with one tap'}</small></span></button>
     <button id="s-share"><span class="ic">${ic('share')}</span><span><b>Share, export &amp; backup</b><small>PDF for your provider, spreadsheets, backup</small></span></button></div>`;
@@ -524,7 +576,15 @@ function renderSupps() {
   $('#s-rt').onclick = routinesSheet;
   $('#s-share').onclick = () => openShare();
 }
-function openAdd() {
+let askedSample = false;
+async function openAdd() {
+  if (!askedSample && C.hasSampleData(S)) {
+    askedSample = true;
+    const v = await dialog('Remove the sample data first?', 'Then your stats and reports only include what you really take.', [
+      { label: 'Remove sample data', value: 'rm', cls: 'danger' }, { label: 'Keep it for now', value: 'keep', cls: 'sec' }]);
+    if (!v) return;
+    if (v === 'rm') await removeSample(true);
+  }
   import('./ocr.js').then(m => m.prewarm()).catch(() => {});
   sheet('Add supplement', `
     <div class="scan">
@@ -652,6 +712,7 @@ function editSupp(s, draft = {}) {
         const ings = d.ingredients.filter(i => i.name && isFinite(parseFloat(i.amount))).map(i => ({ name: i.name, amount: parseFloat(i.amount), unit: C.normUnit(i.unit) }));
         const stockV = $('#s-stock').value.trim();
         const obj = { name, brand: $('#s-brand').value.trim(), form: $('#s-form').value, servingSize: parseFloat($('#s-ss').value.replace(',', '.')) > 0 ? parseFloat($('#s-ss').value.replace(',', '.')) : 1, stock: stockV === '' ? '' : Math.max(0, parseFloat(stockV) || 0), notes: $('#s-notes').value.trim() };
+        if (isNew || String(obj.stock) !== String(s.stock ?? '')) obj.stockAt = Date.now();
         if (isNew) {
           const id = C.uid();
           S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!photoBlob });
@@ -744,7 +805,7 @@ function openShare(defDays) {
       <label class="f">Name on reports (optional)</label><input class="in" id="x-name" value="${esc(S.settings.reportName || '')}" placeholder="e.g. your name and date of birth" autocomplete="off">
       <p class="tiny muted" style="margin:10px 4px">Your data lives only on this phone. Nothing leaves it unless you share a file.</p>
       <details class="more"><summary>More</summary>
-        ${S.demo ? '<p class="small muted">You are looking at sample data.</p>' : ''}
+        ${C.hasSampleData(S) ? '<button class="btn sec" id="x-rmdemo" style="margin-bottom:8px">Remove sample data</button>' : ''}
         ${!S.supps.length ? '<button class="btn sec" id="x-demo" style="margin-bottom:8px">Load sample data</button>' : ''}
         <button class="btn danger" id="x-wipe">Erase all data on this phone</button></details>`, {
       onMount: sh => {
@@ -752,6 +813,7 @@ function openShare(defDays) {
         $('#x-name').onchange = e => { S.settings.reportName = e.target.value.trim(); save(); };
         $$('[data-x]', sh).forEach(b => b.onclick = () => doExport(b.dataset.x, days));
         if ($('#x-demo')) $('#x-demo').onclick = () => { closeSheet(); loadDemo(); };
+        if ($('#x-rmdemo')) $('#x-rmdemo').onclick = () => removeSample();
         $('#x-wipe').onclick = wipe;
       },
     });
@@ -805,7 +867,7 @@ async function wipe() {
 
 /* ================================================================ SAMPLE DATA */
 function loadDemo() {
-  const mk = (name, brand, form, ss, ings, stock) => ({ id: C.uid(), name, brand, form, servingSize: ss, stock, created: Date.now(), ingredients: ings.map(([n, a, u]) => ({ name: n, amount: a, unit: u })) });
+  const mk = (name, brand, form, ss, ings, stock) => ({ id: C.uid(), demo: true, name, brand, form, servingSize: ss, stock, created: Date.now(), ingredients: ings.map(([n, a, u]) => ({ name: n, amount: a, unit: u })) });
   const sp = [
     mk('Multivitamin', 'Sample Brand', 'tablet', 2, [['Vitamin A (as retinyl acetate and 50% as beta-carotene)', 900, 'mcg'], ['Vitamin C (as ascorbic acid)', 250, 'mg'], ['Vitamin D3 (as cholecalciferol)', 25, 'mcg'], ['Vitamin E (as d-alpha tocopheryl succinate)', 30, 'mg'], ['Thiamin', 1.2, 'mg'], ['Riboflavin', 1.3, 'mg'], ['Niacin (as niacinamide)', 16, 'mg'], ['Vitamin B6', 2, 'mg'], ['Folate (as folic acid)', 680, 'mcg DFE'], ['Vitamin B12', 50, 'mcg'], ['Zinc (as zinc oxide)', 11, 'mg'], ['Selenium', 55, 'mcg'], ['Magnesium (as magnesium oxide)', 100, 'mg']], 90),
     mk('Vitamin D3 + K2', 'Sample Brand', 'softgel', 1, [['Vitamin D3 (as cholecalciferol)', 125, 'mcg'], ['Vitamin K2 (as menaquinone-7)', 100, 'mcg']], 40),
@@ -823,14 +885,14 @@ function loadDemo() {
       const its = [{ s: sp[0].id, q: 2 }, { s: sp[1].id, q: 1 }, { s: sp[3].id, q: 2 }];
       if (rnd() < .55) its.push({ s: sp[4].id, q: rnd() < .3 ? 2 : 1 });
       if (d < 25 && rnd() < .5) its.push({ s: sp[5].id, q: 1 });
-      S.logs.push({ id: C.uid(), ts: base + 8 * 36e5 + Math.floor(rnd() * 50) * 6e4, items: its });
+      S.logs.push({ id: C.uid(), demo: true, ts: base + 8 * 36e5 + Math.floor(rnd() * 50) * 6e4, items: its });
     }
-    if (rnd() < .82) S.logs.push({ id: C.uid(), ts: base + 21 * 36e5 + Math.floor(rnd() * 40) * 6e4, items: [{ s: sp[2].id, q: 2 }] });
-    if (rnd() < .7) S.checkins.push({ id: C.uid(), ts: base + 20 * 36e5, energy: 2 + Math.round(rnd() * 3), mood: 3 + Math.round(rnd() * 2), sleep: 2 + Math.round(rnd() * 3), digestion: 3 + Math.round(rnd() * 2), ...(rnd() < .2 ? { pain: 2, note: 'Mild headache in the afternoon' } : {}) });
+    if (rnd() < .82) S.logs.push({ id: C.uid(), demo: true, ts: base + 21 * 36e5 + Math.floor(rnd() * 40) * 6e4, items: [{ s: sp[2].id, q: 2 }] });
+    if (rnd() < .7) S.checkins.push({ id: C.uid(), demo: true, ts: base + 20 * 36e5, energy: 2 + Math.round(rnd() * 3), mood: 3 + Math.round(rnd() * 2), sleep: 2 + Math.round(rnd() * 3), digestion: 3 + Math.round(rnd() * 2), ...(rnd() < .2 ? { pain: 2, note: 'Mild headache in the afternoon' } : {}) });
   }
-  S.routines = [{ id: C.uid(), name: 'Morning', items: { [sp[0].id]: 2, [sp[1].id]: 1, [sp[3].id]: 2 } }, { id: C.uid(), name: 'Evening', items: { [sp[2].id]: 2 } }];
+  S.routines = [{ id: C.uid(), demo: true, name: 'Morning', items: { [sp[0].id]: 2, [sp[1].id]: 1, [sp[3].id]: 2 } }, { id: C.uid(), demo: true, name: 'Evening', items: { [sp[2].id]: 2 } }];
   save(); qty = {}; go('log');
-  toast('Sample data loaded. Erase it in Share & export → More.', null, null, 5000);
+  toast('Sample data loaded. Remove it anytime with the button at the top.', null, null, 5000);
 }
 
 /* ================================================================ BOOT */
