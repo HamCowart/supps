@@ -1,0 +1,39 @@
+# Supps: private supplement log
+
+A web app for iPhone (add it to the Home Screen from Safari) to log supplements in a few taps and see how much of each ingredient you actually take.
+
+**Your data stays on your phone.** There is no server and no account. Label photos are read on the phone (Tesseract OCR running in the browser); nothing is uploaded. Files leave the phone only when you share them.
+
+## Install on iPhone
+
+1. Open the app's address in **Safari**.
+2. Tap **Share** (on iOS 26: tap **•••**, then **Share**), then **Add to Home Screen**. Keep **Open as Web App** on, then tap **Add**.
+3. Open **Supps** from the Home Screen icon and add your data there. Safari and the Home Screen app keep separate data, so install first.
+
+## What it does
+
+- **Add a supplement** by photographing the Supplement Facts label, pasting text from iPhone Live Text, or typing it in. Amounts are checked against the label's %DV and likely misreads are flagged for review.
+- **Log in one tap:** tap a name for your usual amount, use +/−, or tap a routine (Morning, Evening). Change the time if you took them earlier.
+- **Stats:** average daily intake of every ingredient across all products, % Daily Value, days above the adult upper limit (UL), ingredients that come from more than one product, consistency per supplement.
+- **How you feel:** quick 1 to 5 check-ins (energy, mood, sleep, digestion, pain, or your own measures) and a simple comparison of ratings on days with and without each supplement.
+- **History:** calendar, edit or delete entries, ingredient totals for any day.
+- **Share:** PDF report for a healthcare provider, CSV spreadsheets (log, daily totals, averages, regimen, check-ins), a text summary to paste into a patient portal, and a full JSON backup with restore.
+- Works offline after the first visit. Bottle counts warn you when a supplement is running low. Formula changes can apply to past logs or only from today.
+
+Reference values: FDA Daily Values (2016 label rule) and National Academies upper limits for adults (via NIH Office of Dietary Supplements). The app compares numbers; it does not give medical advice.
+
+## Development
+
+No build step. The app is plain HTML, CSS and JavaScript modules in `docs/` (served by GitHub Pages).
+
+```sh
+node --test test/*.test.mjs                 # parser, stats, exports, PDF
+(cd docs && python3 -m http.server 8080) &  # serve locally
+node test/e2e.mjs                           # full run in headless Chrome at iPhone size (needs Playwright)
+```
+
+- `docs/js/core.js`: label parser, units, reference values, statistics, CSV/text exports (no DOM)
+- `docs/js/app.js`: screens; `ui.js`: sheets, dialogs, icons, charts; `store.js`: localStorage and IndexedDB (photos), backup/restore
+- `docs/js/ocr.js`: on-device label reading; `docs/ocr/`: tesseract.js 7.0.0 and the English model (Apache-2.0)
+- `docs/js/pdf.js`: dependency-free PDF report writer
+- `docs/sw.js`: offline cache. Bump `VERSION` when you change files so phones pick up the update.

@@ -1,0 +1,197 @@
+/* End-to-end check in headless Chrome at iPhone size.
+   Run: (cd docs && python3 -m http.server 8080) & node test/e2e.mjs
+   Env: BASE (default http://localhost:8080/), DARK=1, SHOTS=/tmp/shots, CHROME=/usr/bin/google-chrome */
+import { createRequire } from 'module';
+import fs from 'fs';
+const require = createRequire(import.meta.url);
+let pw; try { pw = require('playwright'); } catch { pw = createRequire('/opt/node22/lib/node_modules/')('playwright'); }
+const { chromium, devices } = pw;
+const SHOTS = process.env.SHOTS || '/tmp/shots';
+const FIXTURE = new URL('./fixtures/label1-photo.jpg', import.meta.url).pathname;
+fs.mkdirSync(SHOTS, { recursive: true });
+
+const BASE = process.env.BASE || 'http://localhost:8080/';
+const DARK = !!process.env.DARK, DSF = +(process.env.DSF || 1);
+const ONLY = process.env.ONLY ? process.env.ONLY.split(',') : null;
+const shot = async (page, name) => { if (ONLY && !ONLY.includes(name)) return; await page.waitForTimeout(350); await page.screenshot({ path: `${SHOTS}/${DARK ? 'dark-' : ''}${name}.png` }); };
+const errors = [];
+const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] });
+const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: DSF, colorScheme: DARK ? 'dark' : 'light', acceptDownloads: true });
+const page = await ctx.newPage();
+page.setDefaultTimeout(8000);
+page.on('pageerror', e => errors.push('pageerror: ' + e.message));
+page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') errors.push(`console.${m.type()}: ${m.text()}`); });
+page.on('dialog', d => { errors.push('native dialog: ' + d.message()); d.dismiss(); });
+const step = async (label, fn) => { try { await fn(); console.log('ok  ', label); } catch (e) { console.log('FAIL', label, '-', e.message.split('\n')[0]); errors.push(label + ': ' + e.message.split('\n')[0]); await page.screenshot({ path: `${SHOTS}/fail-${label.replace(/\W+/g, '-')}.png` }).catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.getElementById('dialog-wrap')?.remove()).catch(() => {}); } };
+const tap = sel => page.locator(sel).first().tap();
+const downloads = [];
+page.on('download', d => downloads.push(d));
+
+await page.goto(BASE);
+await step('boot (empty state)', async () => { await page.waitForSelector('#e-demo', { timeout: 8000 }); await shot(page, '01-empty'); });
+await step('sample data', async () => { await tap('#e-demo'); await page.waitForSelector('#ql .row'); await page.waitForTimeout(400); await shot(page, '02-today'); });
+await step('select by tapping name and +', async () => {
+  const rows = page.locator('#ql .row');
+  await rows.nth(0).locator('.main').tap();
+  await rows.nth(1).locator('.plus').tap(); await rows.nth(1).locator('.plus').tap();
+  await rows.nth(2).locator('.plus').tap(); await rows.nth(2).locator('.minus').tap();
+  const t = await page.locator('#d-log').innerText();
+  if (!/Log 2 supplements/.test(t)) throw new Error('dock says ' + t);
+  await shot(page, '03-selected');
+});
+await step('quantity picker', async () => { await page.locator('#ql .row').nth(0).locator('.q').tap(); await page.waitForSelector('.qpick'); await shot(page, '04-qty'); await page.locator('.qpick [data-v="3"]').tap(); const q = await page.locator('#ql .row').nth(0).locator('.q').innerText(); if (q !== '3') throw new Error('qty ' + q); });
+await step('time picker', async () => { await tap('#d-when'); await page.waitForSelector('#wt'); await shot(page, '05-when'); await page.locator('.qpick [data-i="1"]').tap(); const w = await page.locator('#d-when').innerText(); if (/Now/.test(w)) throw new Error('when ' + w); });
+await step('log it', async () => { const before = await page.evaluate(() => window.__supps.S.logs.length); await tap('#d-log'); await page.waitForTimeout(300); const after = await page.evaluate(() => window.__supps.S.logs.length); if (after !== before + 1) throw new Error(`logs ${before}->${after}`); await shot(page, '06-logged'); });
+await step('routine chip fills', async () => { const chip = page.locator('[data-rt]').first(); await chip.tap(); const n = await page.locator('#ql .row.sel').count(); if (n < 1) throw new Error('no rows selected'); await shot(page, '07-routine'); await tap('#d-clr'); });
+await step('check-in', async () => { await tap('#b-feel'); await page.waitForSelector('#cs'); await shot(page, '08-checkin'); const sc = page.locator('.scale').first(); await sc.locator('button').nth(3).tap(); await tap('#cs'); await page.waitForTimeout(200); });
+await step('stats', async () => { await tap('#tabs [data-tab=stats]'); await page.waitForSelector('.kpis'); await shot(page, '09-stats'); await page.locator('#view').evaluate(v => v.scrollTo(0, 700)); await shot(page, '10-stats-2'); await page.locator('#view').evaluate(v => v.scrollTo(0, 99999)); await shot(page, '11-stats-3'); });
+await step('ingredient detail', async () => { await page.locator('.ing[data-k]').nth(2).tap(); await page.waitForSelector('#sheet .kpis'); await shot(page, '12-ing'); await tap('#sheet [data-close]'); });
+await step('compare', async () => { await page.locator('#view').evaluate(v => v.scrollTo(0, 99999)); await tap('#b-cmp'); await page.waitForSelector('#sheet .card'); await shot(page, '13-compare'); await tap('#sheet [data-close]'); });
+await step('history', async () => { await tap('#tabs [data-tab=history]'); await page.waitForSelector('#cal'); await shot(page, '14-history'); const d = page.locator('#cal [data-day]').nth(5); await d.tap(); await page.waitForTimeout(200); await shot(page, '15-history-day'); });
+await step('edit log entry', async () => { const e = page.locator('[data-log]').first(); if (await e.count()) { await e.tap(); await page.waitForSelector('#es'); await shot(page, '16-edit-log'); await tap('#es'); } });
+await step('supplements', async () => { await tap('#tabs [data-tab=supps]'); await page.waitForSelector('#sl'); await shot(page, '17-supps'); });
+await step('edit supplement', async () => { await page.locator('#sl .row').first().tap(); await page.waitForSelector('#s-save'); await shot(page, '18-edit-supp'); await tap('#sheet [data-close]'); });
+await step('add sheet', async () => { await tap('#b-add'); await page.waitForSelector('#a-paste'); await shot(page, '19-add'); });
+const LABEL = `Supplement Facts
+Serving Size 2 Capsules
+Servings Per Container 30
+Amount Per Serving %DV
+Vitamin D3 (as cholecalciferol) 50 mcg (2,000 IU) 250%
+Vitamin K2 (as menaquinone-7) 90 mcg 75%
+Magnesium (as magnesium bisglycinate 100 mg 24%
+chelate)
+Zinc (as zinc picolinate) 15 mg 136%
+Ashwagandha root extract 300 mg †
+† Daily Value not established.`;
+await step('paste text → review', async () => { await tap('#a-paste'); await page.waitForSelector('#pt'); await page.fill('#pt', LABEL); await shot(page, '20-paste'); await tap('#pr'); await page.waitForSelector('#s-save'); await page.waitForTimeout(300); await shot(page, '21-review'); const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('ingredients ' + n); });
+await step('save pasted supplement', async () => { await tap('#s-save'); await page.waitForTimeout(300); const s = await page.evaluate(() => window.__supps.S.supps.at(-1)); if (!s || s.ingredients.length !== 5 || s.servingSize !== 2) throw new Error(JSON.stringify(s)); console.log('     saved as', s.name, s.ingredients.map(i => `${i.name}=${i.amount}${i.unit}`).join('; ')); });
+await step('stock drops on log, Undo restores it', async () => {
+  await tap('#tabs [data-tab=log]');
+  const id = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Zinc').id);
+  const before = await page.evaluate(id => window.__supps.S.supps.find(s => s.id === id).stock, id);
+  await page.locator(`#ql .row[data-id="${id}"] .plus`).tap(); await tap('#d-log');
+  const mid = await page.evaluate(id => window.__supps.S.supps.find(s => s.id === id).stock, id);
+  await page.locator('#toast button').tap(); await page.waitForTimeout(200);
+  const after = await page.evaluate(id => window.__supps.S.supps.find(s => s.id === id).stock, id);
+  if (mid !== before - 1 || after !== before) throw new Error(`stock ${before} -> ${mid} -> ${after}`);
+});
+await step('duplicate within an hour asks first', async () => {
+  if (await page.locator('#d-clr').count()) await tap('#d-clr');
+  const id = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Vitamin C').id);
+  const plus = page.locator(`#ql .row[data-id="${id}"] .plus`);
+  await plus.tap(); await tap('#d-log'); await page.waitForTimeout(150);
+  if (await page.locator('#dialog').count()) throw new Error('asked on first log');
+  await plus.tap(); await tap('#d-log');
+  await page.waitForSelector('#dialog'); const t = await page.locator('#dialog h3').innerText();
+  if (!/Already logged/.test(t)) throw new Error(t);
+  await shot(page, '31-duplicate');
+  await page.locator('#dialog [data-i="1"]').tap(); // Cancel
+  const sel = await page.locator('#ql .row.sel').count(); if (sel !== 1) throw new Error('selection lost');
+  await tap('#d-clr');
+});
+await step('routine: long-press opens manage sheet', async () => {
+  await page.locator('[data-rt]').first().dispatchEvent('contextmenu');
+  await page.waitForSelector('#r-ren'); await shot(page, '30-routine-manage'); await tap('#sheet [data-close]');
+});
+await step('formula change keeps past logs', async () => {
+  await tap('#tabs [data-tab=supps]');
+  const sid = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Vitamin C').id);
+  const st0 = await page.evaluate(() => { const { C, S } = window.__supps; return C.computeStats(S, { days: 30, now: C.startOfDay(Date.now()) - 1 }).ings.find(i => i.key === 'Vitamin C').total; });
+  await page.locator(`#sl .row[data-id="${sid}"]`).tap(); await page.waitForSelector('#s-save');
+  await page.locator('.irw [data-f=amount]').first().fill('1000');
+  await tap('#s-save'); await page.waitForSelector('#dialog');
+  await page.locator('#dialog [data-i="1"]').tap(); // only from today
+  await page.waitForTimeout(200);
+  const r = await page.evaluate(sid => { const { C, S } = window.__supps; const s = S.supps.find(x => x.id === sid); return { past: (s.past || []).length, amt: s.ingredients[0].amount, total: C.computeStats(S, { days: 30, now: C.startOfDay(Date.now()) - 1 }).ings.find(i => i.key === 'Vitamin C').total }; }, sid);
+  if (r.past !== 1 || r.amt !== 1000 || Math.abs(r.total - st0) > 1e-6) throw new Error(JSON.stringify({ ...r, st0 }));
+});
+await step('archive and restore a supplement', async () => {
+  const sid = await page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Zinc').id);
+  await page.locator(`#sl .row[data-id="${sid}"]`).tap(); await page.waitForSelector('#s-arch'); await tap('#s-arch');
+  await tap('#tabs [data-tab=log]'); const vis = await page.locator(`#ql .row[data-id="${sid}"]`).count(); if (vis) throw new Error('archived still on Today');
+  await tap('#tabs [data-tab=supps]'); await page.locator('details.more summary').first().tap();
+  await page.locator(`#sl2 .row[data-id="${sid}"]`).tap(); await page.waitForSelector('#s-arch'); await tap('#s-arch');
+  await tap('#tabs [data-tab=log]'); if (!(await page.locator(`#ql .row[data-id="${sid}"]`).count())) throw new Error('not restored');
+});
+await step('change what you rate', async () => {
+  await tap('#b-feel'); await tap('#cm'); await page.waitForSelector('#mt');
+  await page.fill('#mt', 'Energy\nMood\nSleep quality\nHeadache *\nFocus');
+  await tap('#msave'); await page.waitForSelector('#cs');
+  const labels = await page.$$eval('.srow .sl', xs => xs.map(x => x.firstChild.textContent));
+  if (labels.join('|') !== 'Energy|Mood|Sleep quality|Headache|Focus') throw new Error(labels.join('|'));
+  await tap('#sheet [data-close]');
+});
+await step('invalid backup file is rejected', async () => {
+  fs.writeFileSync('/tmp/not-a-backup.json', '{"hello": 1}');
+  await tap('#tabs [data-tab=history]'); await tap('#b-share2'); await page.waitForSelector('[data-x=restore]');
+  const fc = page.waitForEvent('filechooser'); await tap('[data-x=restore]'); (await fc).setFiles('/tmp/not-a-backup.json');
+  await page.waitForTimeout(300); const t = await page.locator('#toast').innerText(); if (!/isn.t a Supps backup/.test(t)) throw new Error(t);
+  await tap('#sheet [data-close]');
+});
+await step('photo scan (on-device OCR)', async () => {
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-lib');
+  const t0 = Date.now();
+  const fc = page.waitForEvent('filechooser'); await tap('#a-lib'); (await fc).setFiles(FIXTURE);
+  await page.waitForSelector('#pg', { timeout: 5000 }); await page.waitForTimeout(800); await shot(page, '22-reading');
+  await page.waitForSelector('#s-save', { timeout: 90000 });
+  console.log('     OCR took', Date.now() - t0, 'ms');
+  await page.waitForTimeout(400); await shot(page, '23-scanned');
+  const ings = await page.$$eval('.irw', rs => rs.map(r => [...r.querySelectorAll('input,select')].map(i => i.value).join(' | ')));
+  console.log('     ' + ings.join('\n     '));
+  await tap('#s-save'); await page.waitForTimeout(300);
+});
+await step('share sheet + PDF', async () => {
+  await tap('#tabs [data-tab=stats]'); await tap('#b-share'); await page.waitForSelector('[data-x=pdf]'); await shot(page, '24-share');
+  await page.fill('#x-name', 'Test Person');
+  const n0 = downloads.length; await tap('[data-x=pdf]');
+  for (let i = 0; i < 50 && downloads.length === n0; i++) await page.waitForTimeout(100);
+  if (downloads.length === n0) throw new Error('no download');
+  const d = downloads.at(-1); await d.saveAs('/tmp/e2e-report.pdf'); console.log('     pdf', d.suggestedFilename(), fs.statSync('/tmp/e2e-report.pdf').size, 'bytes');
+});
+await step('CSV files', async () => {
+  const n0 = downloads.length; await tap('[data-x=csv]');
+  for (let i = 0; i < 50 && downloads.length < n0 + 5; i++) await page.waitForTimeout(100);
+  const got = downloads.slice(n0); for (const d of got) await d.saveAs('/tmp/e2e-' + d.suggestedFilename());
+  console.log('     csv', got.map(d => d.suggestedFilename()).join(', '));
+  if (got.length < 4) throw new Error('csv count ' + got.length);
+});
+await step('text summary to clipboard', async () => {
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
+  await tap('[data-x=txt]'); await page.waitForTimeout(300);
+  const t = await page.evaluate(() => navigator.clipboard.readText());
+  if (!/Supplement summary/.test(t)) throw new Error('clipboard: ' + t.slice(0, 80));
+  fs.writeFileSync('/tmp/e2e-summary.txt', t);
+});
+await step('backup → erase → restore', async () => {
+  const n0 = downloads.length; await tap('[data-x=backup]');
+  for (let i = 0; i < 50 && downloads.length === n0; i++) await page.waitForTimeout(100);
+  const d = downloads.at(-1); await d.saveAs('/tmp/e2e-backup.json');
+  const before = await page.evaluate(() => ({ s: window.__supps.S.supps.length, l: window.__supps.S.logs.length, c: window.__supps.S.checkins.length }));
+  await tap('#sheet [data-close]'); await tap('#tabs [data-tab=stats]'); await tap('#b-share'); await page.waitForSelector('[data-x=pdf]');
+  await page.locator('details.more summary').tap(); await tap('#x-wipe');
+  await page.locator('#dialog [data-i="0"]').tap(); await page.locator('#dialog [data-i="0"]').tap();
+  await page.waitForTimeout(300);
+  const mid = await page.evaluate(() => window.__supps.S.logs.length); if (mid !== 0) throw new Error('not erased');
+  await page.evaluate(() => document.querySelector('#tabs [data-tab=history]').click());
+  await tap('#b-share2'); await page.waitForSelector('[data-x=restore]');
+  const fc = page.waitForEvent('filechooser'); await tap('[data-x=restore]'); const ch = await fc; await ch.setFiles('/tmp/e2e-backup.json');
+  await page.locator('#dialog [data-i="0"]').tap(); await page.waitForTimeout(500);
+  const after = await page.evaluate(() => ({ s: window.__supps.S.supps.length, l: window.__supps.S.logs.length, c: window.__supps.S.checkins.length }));
+  if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error(JSON.stringify({ before, after }));
+  const photos = await page.evaluate(() => window.__supps.store.photos.keys());
+  console.log('     restored', JSON.stringify(after), 'photos', photos.length);
+});
+await step('reload keeps data', async () => { await page.reload(); await page.waitForSelector('#ql .row'); const n = await page.evaluate(() => window.__supps.S.logs.length); if (n < 10) throw new Error('logs ' + n); });
+await step('works offline (app + label reader)', async () => {
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await ctx.setOffline(true);
+  await page.reload(); await page.waitForSelector('#ql .row', { timeout: 8000 });
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-lib');
+  const fc = page.waitForEvent('filechooser'); await tap('#a-lib'); (await fc).setFiles(FIXTURE);
+  await page.waitForSelector('#s-save', { timeout: 60000 });
+  const n = await page.locator('.irw').count(); if (n < 2) throw new Error('offline OCR found ' + n);
+  await ctx.setOffline(false);
+});
+console.log('\nERRORS:', errors.length ? '\n' + errors.join('\n') : 'none');
+await browser.close();
+process.exit(errors.length ? 1 : 0);

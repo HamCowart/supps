@@ -1,0 +1,953 @@
+/* Supps core logic: units, ingredient matching, label parsing, dose math and stats.
+   Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
+
+export const DAY = 864e5;
+export const pad = n => String(n).padStart(2, '0');
+export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+export const startOfDay = ts => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
+export const addDays = (ts, n) => { const d = new Date(ts); d.setDate(d.getDate() + n); return d.getTime(); };
+export const parseDayKey = k => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d).getTime(); };
+export function dayRange(from, to) {
+  const out = [], end = startOfDay(to), d = new Date(startOfDay(from));
+  while (d.getTime() <= end) { out.push(dayKey(d.getTime())); d.setDate(d.getDate() + 1); }
+  return out;
+}
+export const minutesOfDay = ts => { const d = new Date(ts); return d.getHours() * 60 + d.getMinutes(); };
+export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
+/* Number formatting: US style, sensible precision, no trailing zeros. */
+export function fmtNum(n, maxDp) {
+  if (n == null || !isFinite(n)) return '–';
+  const a = Math.abs(n);
+  let dp = a >= 100 ? 0 : a >= 10 ? 1 : a >= 0.1 ? 2 : 3;
+  if (maxDp != null) dp = Math.min(dp, maxDp);
+  let s = (Math.round(n * 10 ** dp) / 10 ** dp).toFixed(dp);
+  if (s.includes('.')) s = s.replace(/\.?0+$/, '');
+  if (s === '-0') s = '0';
+  const [i, f] = s.split('.');
+  return i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (f ? '.' + f : '');
+}
+export const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : (many || one + 's')}`;
+
+/* ------------------------------------------------------------------ units */
+export const UNIT_CHOICES = ['mg', 'mcg', 'g', 'IU', 'mcg DFE', 'mcg RAE', 'mg NE', 'B CFU', 'M CFU', 'ml', 'kcal'];
+const MCG_RE = 'mcg|µg|μg|ug|meg|mog|mcq|rncg|mcg\\.|micrograms?';
+export function normUnit(u) {
+  const s = String(u ?? '').trim();
+  const l = s.toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '');
+  if (!l) return 'mg';
+  if (new RegExp(`^(${MCG_RE}) ?dfe$`).test(l)) return 'mcg DFE';
+  if (new RegExp(`^(${MCG_RE}) ?rae$`).test(l)) return 'mcg RAE';
+  if (new RegExp(`^(${MCG_RE})$`).test(l)) return 'mcg';
+  if (/^mg ?ne$/.test(l)) return 'mg NE';
+  if (/^mg ?(α-?te|a-?te|alpha-?te|at|alpha-tocopherol|dfe|gae)$/.test(l)) return 'mg';
+  if (/^(mg|rng|mq|mgs|milligrams?)$/.test(l)) return 'mg';
+  if (/^(g|gm|grams?)$/.test(l)) return 'g';
+  if (/^(iu|i\.u|l\.u|1u|lu|ius)$/.test(l)) return 'IU';
+  if (/^(billion|bil|b)( ?cfus?)?$/.test(l)) return 'B CFU';
+  if (/^(million|mil|m) ?cfus?$|^million$/.test(l)) return 'M CFU';
+  if (/^cfus?$/.test(l)) return 'CFU';
+  if (/^(ml|milliliters?)$/.test(l)) return 'ml';
+  if (/^(kcal|cal|calories)$/.test(l)) return 'kcal';
+  return s;
+}
+const MASS = { mcg: 1, 'mcg DFE': 1, 'mcg RAE': 1, mg: 1e3, 'mg NE': 1e3, g: 1e6 };
+const CFU = { CFU: 1, 'M CFU': 1e6, 'B CFU': 1e9 };
+
+/* -------------------------------------------------------- reference values
+   dv  = FDA Daily Value, adults & children 4+ (2016 rule, used on current labels)
+   ul  = Tolerable Upper Intake Level, adults 19+ (National Academies; NIH ODS)
+   old = pre-2016 label DV [amount, unit], only used to sanity-check %DV on older labels */
+export const NUTRIENTS = {
+  'Vitamin A': { unit: 'mcg RAE', dv: 900, ul: 3000, old: [5000, 'IU'], ulNote: 'The UL counts only preformed vitamin A (retinol, retinyl palmitate/acetate). Beta-carotene does not count.' },
+  'Vitamin C': { unit: 'mg', dv: 90, ul: 2000, old: [60, 'mg'] },
+  'Vitamin D': { unit: 'mcg', dv: 20, ul: 100, old: [400, 'IU'], ulNote: '100 mcg = 4,000 IU.' },
+  'Vitamin E': { unit: 'mg', dv: 15, ul: 1000, old: [30, 'IU'], ulNote: 'UL applies to supplemental alpha-tocopherol (1,000 mg ≈ 1,500 IU natural or 2,200 IU synthetic).' },
+  'Vitamin K': { unit: 'mcg', dv: 120, old: [80, 'mcg'], ulNote: 'No UL set. People on warfarin should keep vitamin K intake steady; ask your provider.' },
+  'Thiamin (B1)': { unit: 'mg', dv: 1.2, old: [1.5, 'mg'] },
+  'Riboflavin (B2)': { unit: 'mg', dv: 1.3, old: [1.7, 'mg'] },
+  'Niacin (B3)': { unit: 'mg', dv: 16, ul: 35, old: [20, 'mg'], ulNote: 'UL applies to niacin from supplements and fortified foods (flushing).' },
+  'Pantothenic acid (B5)': { unit: 'mg', dv: 5, old: [10, 'mg'] },
+  'Vitamin B6': { unit: 'mg', dv: 1.7, ul: 100, old: [2, 'mg'], ulNote: 'US UL is 100 mg. Europe (EFSA, 2023) set a lower limit of 12 mg/day.' },
+  'Biotin (B7)': { unit: 'mcg', dv: 30, old: [300, 'mcg'], ulNote: 'No UL set. High-dose biotin can distort some lab tests (e.g. thyroid, troponin): tell the lab you take it.' },
+  'Folate (B9)': { unit: 'mcg DFE', dv: 400, ul: 1700, old: [400, 'mcg'], ulNote: 'UL is 1,000 mcg of folic acid (= 1,700 mcg DFE) from supplements and fortified foods.' },
+  'Vitamin B12': { unit: 'mcg', dv: 2.4, old: [6, 'mcg'] },
+  'Choline': { unit: 'mg', dv: 550, ul: 3500 },
+  'Calcium': { unit: 'mg', dv: 1300, ul: 2500, old: [1000, 'mg'], ulNote: 'UL is 2,500 mg for ages 19–50 and 2,000 mg for 51+.' },
+  'Iron': { unit: 'mg', dv: 18, ul: 45, old: [18, 'mg'] },
+  'Phosphorus': { unit: 'mg', dv: 1250, ul: 4000, old: [1000, 'mg'], ulNote: 'UL is 4,000 mg (3,000 mg over age 70).' },
+  'Iodine': { unit: 'mcg', dv: 150, ul: 1100, old: [150, 'mcg'] },
+  'Magnesium': { unit: 'mg', dv: 420, ul: 350, old: [400, 'mg'], ulNote: 'UL counts magnesium from supplements and medicines only, not food.' },
+  'Zinc': { unit: 'mg', dv: 11, ul: 40, old: [15, 'mg'] },
+  'Selenium': { unit: 'mcg', dv: 55, ul: 400, old: [70, 'mcg'] },
+  'Copper': { unit: 'mg', dv: 0.9, ul: 10, old: [2, 'mg'] },
+  'Manganese': { unit: 'mg', dv: 2.3, ul: 11, old: [2, 'mg'] },
+  'Chromium': { unit: 'mcg', dv: 35, old: [120, 'mcg'] },
+  'Molybdenum': { unit: 'mcg', dv: 45, ul: 2000, old: [75, 'mcg'] },
+  'Chloride': { unit: 'mg', dv: 2300, ul: 3600, old: [3400, 'mg'] },
+  'Sodium': { unit: 'mg', dv: 2300, old: [2400, 'mg'] },
+  'Potassium': { unit: 'mg', dv: 4700, old: [3500, 'mg'] },
+  'Boron': { unit: 'mg', ul: 20 },
+  'Nickel': { unit: 'mg', ul: 1 },
+  'Vanadium': { unit: 'mg', ul: 1.8 },
+  'Fluoride': { unit: 'mg', ul: 10 },
+  'Total carbohydrate': { unit: 'g', dv: 275, macro: 1 },
+  'Total sugars': { unit: 'g', macro: 1 },
+  'Added sugars': { unit: 'g', dv: 50, macro: 1 },
+  'Dietary fiber': { unit: 'g', dv: 28, macro: 1 },
+  'Protein': { unit: 'g', dv: 50, macro: 1 },
+  'Total fat': { unit: 'g', dv: 78, macro: 1 },
+  'Saturated fat': { unit: 'g', dv: 20, macro: 1 },
+  'Cholesterol': { unit: 'mg', dv: 300, macro: 1 },
+};
+export const REF_SOURCE = 'Daily Values: FDA (2016 label rule). Upper limits (UL): National Academies, as published by NIH Office of Dietary Supplements, adults 19+.';
+
+/* ------------------------------------------------------ ingredient names */
+const VIT = '(?:vitamin|vit\\.?|vltamin|vitamln|vitarnin)\\s*';
+const ALIASES = [
+  [/nicotinamide riboside|\bniagen\b/, 'Nicotinamide riboside'],
+  [/nicotinamide mononucleotide|^nmn\b/, 'NMN'],
+  [/^(β|beta)[- ]?nadh?\b|^nadh?\+?$|^nad\b/, 'NAD+'],
+  [new RegExp(`^${VIT}a\\b|^retinol|^retinyl|^vitamin a palmitate`), 'Vitamin A'],
+  [new RegExp(`^${VIT}c\\b|^(l-)?ascorb|^(sodium|calcium|magnesium|potassium|zinc|buffered) ascorbate|^ester-?c\\b`), 'Vitamin C'],
+  [new RegExp(`^${VIT}d\\s*-?[23]?\\b|^d3\\b|^cholecalciferol|^ergocalciferol`), 'Vitamin D'],
+  [new RegExp(`^${VIT}e\\b|^(d|dl|rrr|all-rac)-?\\s*(alpha|α)[- ]?tocopher|^(alpha|α)[- ]?tocopher|^tocopheryl`), 'Vitamin E'],
+  [new RegExp(`^${VIT}k\\s*-?[12]?\\b|^phylloquinone|^phytonadione|^menaquinone|^mk-?[47]\\b|^menatetrenone`), 'Vitamin K'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*1\\b|^thiamin|^benfotiamine`), 'Thiamin (B1)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*2\\b|^riboflavin`), 'Riboflavin (B2)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*3\\b|^niacin|^nicotinic acid|^inositol hexa-?nicotinate|^nicotinamide\\b`), 'Niacin (B3)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*5\\b|^pantothen|^(d-)?calcium pantothenate|^pantethine`), 'Pantothenic acid (B5)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*6\\b|^pyridox|^p-?5-?p\\b`), 'Vitamin B6'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*7\\b|^(d-)?biotin|^${VIT}h\\b`), 'Biotin (B7)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*9\\b|^folate|^folic|^(l-|6s-)?(5-)?methyl-?folate|^(l-)?5-?mthf|^metafolin|^quatrefolic|^folinic|^calcium folinate|^methyltetrahydrofolate`), 'Folate (B9)'],
+  [new RegExp(`^${VIT}b\\s*-?\\s*12\\b|^b-?12\\b|cobalamin|^dibencozide`), 'Vitamin B12'],
+  [/^choline\b/, 'Choline'],
+  [/^(myo-?)?inositol\b/, 'Inositol'],
+  [/^(ferrous|ferric|iron)\b|^carbonyl iron/, 'Iron'],
+  [/^(cupric|copper)\b/, 'Copper'],
+  [/^(potassium|sodium) iodide|^iodine\b|^iodide\b/, 'Iodine'],
+  [/^(sodium )?selen(ite|ate)|^(l-)?selenomethionine|^selenium\b/, 'Selenium'],
+  [/^((sodium|ammonium) )?molybd/, 'Molybdenum'],
+  [/^chromium\b/, 'Chromium'],
+  [/^boron\b|^calcium fructoborate/, 'Boron'],
+  [/^calcium\b(?!.*\b(pantothen|ascorb|folinate|hmb|d-glucarate|alpha-ketoglutarate|akg)\b)/, 'Calcium'],
+  [/^magnesium\b(?!.*\b(ascorb|stearate)\b)/, 'Magnesium'],
+  [/^zinc\b/, 'Zinc'],
+  [/^manganese\b/, 'Manganese'],
+  [/^phosph(orus|ate)\b/, 'Phosphorus'],
+  [/^potassium\b(?!.*\biodide\b)/, 'Potassium'],
+  [/^sodium\b(?!.*\b(selen\w*|molybd\w*|iodide|ascorbate|alginate|bicarbonate|hyaluronate|r-lipoate)\b)/, 'Sodium'],
+  [/^chloride\b/, 'Chloride'],
+  [/^silic(on|a)\b|^orthosilicic/, 'Silicon'],
+  [/^vanad/, 'Vanadium'],
+  [/^nickel\b/, 'Nickel'],
+  [/^lithium\b/, 'Lithium'],
+  [/^strontium\b/, 'Strontium'],
+  [/^fluorid/, 'Fluoride'],
+  [/^total carb|^carbohydrates?\b/, 'Total carbohydrate'],
+  [/^(total )?sugars?\b/, 'Total sugars'],
+  [/^(incl(udes|\.)? )?added sugars?/, 'Added sugars'],
+  [/^(total )?(dietary )?fiber|^soluble fiber/, 'Dietary fiber'],
+  [/^protein\b/, 'Protein'],
+  [/^saturated fat/, 'Saturated fat'],
+  [/^total fat\b|^fat\b/, 'Total fat'],
+  [/^cholesterol\b/, 'Cholesterol'],
+  [/^calories\b/, 'Calories'],
+  [/^(total )?omega-?3s?\b(?! fish)/, 'Omega-3 (total)'],
+  [/^epa\b|^eicosapentaenoic/, 'EPA'],
+  [/^dha\b|^docosahexaenoic/, 'DHA'],
+  [/^dpa\b|^docosapentaenoic/, 'DPA'],
+  [/^fish oil/, 'Fish oil'], [/^krill oil/, 'Krill oil'], [/^cod liver oil/, 'Cod liver oil'], [/^(algal|algae) oil/, 'Algal oil'],
+  [/^co-?enzyme q-?10|^co-?q-?10|^ubiquin(one|ol)/, 'CoQ10'],
+  [/^melatonin/, 'Melatonin'],
+  [/^(l-)?theanine/, 'L-Theanine'],
+  [/^n-?acetyl[- ]?(l-)?cysteine|^nac\b/, 'NAC'],
+  [/^(alpha|α|r)[- ]?lipoic|^r-?ala\b/, 'Alpha-lipoic acid'],
+  [/^(alpha|α)[- ]?linolenic/, 'ALA (omega-3)'],
+  [/^curcumin/, 'Curcumin'], [/^turmeric/, 'Turmeric'],
+  [/^ashwagandha|^withania/, 'Ashwagandha'],
+  [/^creatine/, 'Creatine'], [/^collagen/, 'Collagen'], [/^glucosamine/, 'Glucosamine'], [/^chondroitin/, 'Chondroitin'],
+  [/^msm\b|^methylsulfonylmethane/, 'MSM'], [/^glycine\b/, 'Glycine'], [/^taurine\b/, 'Taurine'],
+  [/^quercetin/, 'Quercetin'], [/^(trans-)?resveratrol/, 'Resveratrol'], [/^berberine/, 'Berberine'],
+  [/^lutein\b/, 'Lutein'], [/^(meso-)?zeaxanthin/, 'Zeaxanthin'], [/^lycopene/, 'Lycopene'], [/^astaxanthin/, 'Astaxanthin'],
+  [/^(beta|β)[- ]?carotene/, 'Beta-carotene'],
+  [/^elderberr|^sambucus/, 'Elderberry'], [/^echinacea/, 'Echinacea'], [/^saw palmetto/, 'Saw palmetto'],
+  [/^psyllium/, 'Psyllium'], [/^caffeine/, 'Caffeine'],
+  [/^acetyl[- ]?l-?carnitine|^alcar\b/, 'Acetyl-L-carnitine'], [/^(l-)?carnitine/, 'L-Carnitine'],
+  [/^5-?htp\b/, '5-HTP'], [/^gaba\b/, 'GABA'], [/^(l-)?tyrosine/, 'L-Tyrosine'], [/^(l-)?glutamine/, 'L-Glutamine'],
+  [/^(l-)?arginine/, 'L-Arginine'], [/^(l-)?citrulline/, 'L-Citrulline'], [/^(l-)?lysine/, 'L-Lysine'],
+  [/^rhodiola/, 'Rhodiola'], [/^ginkgo/, 'Ginkgo'], [/^((panax|asian|american|korean|siberian) )?ginseng/, 'Ginseng'],
+  [/^milk thistle|^silymarin/, 'Milk thistle'], [/^garlic|^allicin/, 'Garlic'], [/^ginger\b/, 'Ginger'],
+  [/^cinnamon/, 'Cinnamon'], [/^green tea|^egcg\b/, 'Green tea extract'], [/^bacopa/, 'Bacopa'],
+  [/^lion'?s mane/, "Lion's mane"], [/^reishi/, 'Reishi'], [/^spirulina/, 'Spirulina'], [/^chlorella/, 'Chlorella'],
+  [/^black pepper|^piperine|^bioperine/, 'Black pepper extract'], [/^hyaluronic|^sodium hyaluronate/, 'Hyaluronic acid'],
+  [/^(probiotic|lactobacillus|bifidobacterium|lacticaseibacillus|limosilactobacillus|lactiplantibacillus|saccharomyces|streptococcus|bacillus|l\.|b\.|s\.)/, 'Probiotics'],
+];
+const ACRONYMS = /\b(dha|epa|dpa|nac|msm|gaba|egcg|coq10|hcl|hmb|nmn|nad|dfe|rae|mk-7|mk-4|ala|alcar|htp|pqq|sam-e|cbd|dim|mct|b\d+|d3|k2)\b/gi;
+export function sentenceCase(s) {
+  s = String(s || '').trim().toLowerCase();
+  s = s.charAt(0).toUpperCase() + s.slice(1);
+  return s.replace(ACRONYMS, w => w.toUpperCase()).replace(/\bCOQ10\b/, 'CoQ10');
+}
+export function stripName(name) {
+  return String(name || '').toLowerCase()
+    .replace(/[®™©*†‡§]/g, ' ').replace(/[’`]/g, "'")
+    .replace(/\([^)]*\)?|\[[^\]]*\]?/g, ' ')
+    .replace(/\s*[,;]?\s+\b(as|from|providing|supplying|yielding|standardized)\b.*$/, '')
+    .replace(/:.*$/, '')
+    .replace(/\s+/g, ' ').trim();
+}
+const keyCache = new Map();
+export function canonKey(name, unit) {
+  const fam = unit ? unitFamily(normUnit(unit)) : null;
+  if (fam === 'cfu') return 'Probiotics';
+  const ck = name;
+  if (keyCache.has(ck)) return keyCache.get(ck);
+  const s = stripName(name);
+  let key = null;
+  for (const [re, k] of ALIASES) if (re.test(s)) { key = k; break; }
+  if (key === 'Probiotics') key = null; // only lump strains together when measured in CFU
+  if (!key) key = sentenceCase(s.replace(/[^a-z0-9 '\-+/&.]/g, '').replace(/\s+/g, ' ')) || 'Unnamed';
+  if (keyCache.size > 2000) keyCache.clear();
+  keyCache.set(ck, key);
+  return key;
+}
+export function unitFamily(u) {
+  if (MASS[u]) return 'mass';
+  if (CFU[u]) return 'cfu';
+  return u; // IU (when not convertible), ml, kcal, enzyme units...
+}
+
+// Share of vitamin A that is preformed (counts toward the UL). Conservative: unknown mix counts fully.
+export function preformedShare(name) {
+  const s = String(name || '').toLowerCase();
+  let m = s.match(/(\d{1,3})\s*%\s*(as\s+)?(beta|β|mixed|carot)/);
+  if (m) return Math.max(0, 1 - m[1] / 100);
+  m = s.match(/(\d{1,3})\s*%\s*(as\s+)?(retin|vitamin a (palmitate|acetate)|preformed)/);
+  if (m) return Math.min(1, m[1] / 100);
+  const caro = /beta[- ]?carotene|β-carotene|carotenoid|provitamin/.test(s);
+  const ret = /retin|palmitate|acetate|fish liver|cod liver/.test(s);
+  if (caro && !ret) return 0;
+  return 1;
+}
+
+/* Convert one ingredient amount to the canonical measure for its key.
+   Returns { fam: 'mass'|'cfu'|unit, v, ulv } where mass is in mcg (RAE for vitamin A, DFE for folate). */
+export function toCanon(amount, unit, key, name) {
+  const u = normUnit(unit), a = +amount;
+  if (!isFinite(a)) return { fam: u, v: 0, ulv: 0 };
+  let fam = unitFamily(u), v = a, ulv;
+  if (fam === 'mass') v = a * MASS[u];
+  else if (fam === 'cfu') v = a * CFU[u];
+  else if (u === 'IU') {
+    if (key === 'Vitamin D') { fam = 'mass'; v = a * 0.025; }
+    else if (key === 'Vitamin A') { fam = 'mass'; v = a * 0.3; }
+    else if (key === 'Vitamin E') { fam = 'mass'; v = a * (/\bdl-|synthetic|all-rac/i.test(name || '') ? 450 : 670); }
+  }
+  if (key === 'Folate (B9)' && fam === 'mass' && (u === 'mcg' || u === 'mg')) v *= 1.7; // folic acid/methylfolate mass -> DFE
+  ulv = key === 'Vitamin A' ? v * preformedShare(name) : v;
+  return { fam, v, ulv };
+}
+
+/* Display unit for an aggregated value (v in base units). */
+export function displayUnit(key, fam, v) {
+  if (fam === 'mass') {
+    const r = NUTRIENTS[key];
+    if (r) {
+      if (r.unit === 'mcg' && v >= 1e5) return 'mg';
+      return r.unit;
+    }
+    return v >= 1e7 ? 'g' : v >= 1e3 ? 'mg' : 'mcg';
+  }
+  if (fam === 'cfu') return v >= 1e9 ? 'B CFU' : 'M CFU';
+  return fam;
+}
+const DIV = { mcg: 1, 'mcg DFE': 1, 'mcg RAE': 1, mg: 1e3, 'mg NE': 1e3, g: 1e6, 'B CFU': 1e9, 'M CFU': 1e6, CFU: 1 };
+export const inUnit = (v, u) => v / (DIV[u] || 1);
+export const fmtAmount = (v, u) => `${fmtNum(inUnit(v, u))} ${u}`;
+export function refPct(key, fam, v, kind) {
+  const r = NUTRIENTS[key];
+  if (!r || fam !== 'mass' || !r[kind]) return null;
+  return v / (r[kind] * MASS[r.unit]) * 100;
+}
+
+/* ------------------------------------------------------------ forms */
+export const FORMS = {
+  capsule: ['capsule', 'capsules'], softgel: ['softgel', 'softgels'], tablet: ['tablet', 'tablets'],
+  gummy: ['gummy', 'gummies'], chewable: ['chewable', 'chewables'], lozenge: ['lozenge', 'lozenges'],
+  scoop: ['scoop', 'scoops'], tsp: ['tsp', 'tsp'], tbsp: ['tbsp', 'tbsp'], ml: ['ml', 'ml'],
+  drop: ['drop', 'drops'], dropper: ['dropper', 'droppers'], packet: ['packet', 'packets'],
+  spray: ['spray', 'sprays'], serving: ['serving', 'servings'],
+};
+export const formWord = (form, n) => (FORMS[form] || FORMS.serving)[n === 1 ? 0 : 1];
+export function guessForm(s) {
+  s = String(s || '').toLowerCase();
+  if (/soft ?gels?|gel ?caps?|liquid caps?|fish oil caps/.test(s)) return 'softgel';
+  if (/gumm(y|ies)/.test(s)) return 'gummy';
+  if (/chewable|chews?\b/.test(s)) return 'chewable';
+  if (/lozenges?|pastilles?|troches?/.test(s)) return 'lozenge';
+  if (/caps(ules?)?\b|vcaps?|veg(gie|etarian)? ?caps?/.test(s)) return 'capsule';
+  if (/tab(let)?s?\b|caplets?/.test(s)) return 'tablet';
+  if (/scoops?/.test(s)) return 'scoop';
+  if (/tablespoons?|tbsp/.test(s)) return 'tbsp';
+  if (/teaspoons?|tsp/.test(s)) return 'tsp';
+  if (/droppers?(ful)?/.test(s)) return 'dropper';
+  if (/drops?\b/.test(s)) return 'drop';
+  if (/\bml\b|milliliters?/.test(s)) return 'ml';
+  if (/packets?|sticks?|sachets?|pouch/.test(s)) return 'packet';
+  if (/sprays?|pumps?/.test(s)) return 'spray';
+  return null;
+}
+
+/* ------------------------------------------------------------ label parser */
+const NUM = String.raw`(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)`;
+const UNIT = String.raw`(mcg\s*DFE|mcg\s*RAE|mg\s*NE|mg\s*(?:α-?TE|a-?TE|alpha-?TE|AT)|mcg|µg|μg|mg|grams?|g|IU|billion(?:\s*CFUs?)?|million\s*CFUs?|CFUs?|kcal|mL)`;
+const AMT_RE = new RegExp(`${NUM}\\s*${UNIT}(?![a-z0-9])`, 'gi');
+const END_RE = /^\W{0,3}(percent daily values?|%?\s*daily values? (is |are )?not established|other ingredients|other ingr|ingredients\s*:|inactive ingredients|contains\s*:|allergen|suggested use|directions|recommended use|warning|caution|keep out of reach|store (in|at)|manufactured|distributed|made in|packaged|these statements|this statement|free of|does not contain|no (artificial|gluten)|gluten[- ]free|vegan|non-?gmo)/i;
+const SKIP_RE = /serving\s*size|servings?\s*per|amount\s*per|^\W*%\s*(daily value|dv)\W*$|^\W*(daily value|%dv|dv)\W*$|^\W*amount\W*$|^\W*each\b.*\bcontains?\W*$|^\W*supplement\s*facts\W*$|^\W*nutrition\s*facts\W*$|^\W*calories\b(?!.*\bkcal\b)|^\W*per serving\W*$/i;
+const DV_ONLY_RE = /^\W{0,2}(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%\s*[*†‡]*\W{0,2}$/;
+const MARK_ONLY_RE = /^\s*[*†‡]{1,3}\s*$/;
+const WORDNUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, half: 0.5 };
+
+export function normalizeOcrText(text) {
+  let t = String(text || '').replace(/\r/g, '').replace(/\t/g, '  ')
+    .replace(/[|¦]/g, ' ').replace(/[’‘`]/g, "'").replace(/[“”]/g, '"').replace(/\u00a0/g, ' ')
+    .replace(/[—–]/g, '-');
+  t = t.replace(/(\d{1,3}),\s+(\d{3})(?=\s*(?:mcg|mg|iu|g)\b)/gi, '$1,$2');
+  // OCR digit confusions next to units: 1O0 mg -> 100 mg, l5 mg -> 15 mg
+  t = t.replace(/(^|[\s(])([0-9OolI]{1,6}(?:[.,][0-9OolI]{1,3})*)(\s*(?:mcg|mg|meg|mog|rng|iu|g\b|µg|ug))/gi, (m, a, n, u) =>
+    /\d/.test(n) ? a + n.replace(/[Oo]/g, '0').replace(/[lI]/g, '1') + u : m);
+  t = t.replace(/(\d)\s*(?:µg|μg|ug|meg|mog|mcq|rncg|pg|yg)(?![a-z])/gi, '$1 mcg')
+    .replace(/(\d)\s*(?:rng|mq|mgs|mg\.)(?![a-z])/gi, '$1 mg')
+    .replace(/(\d)\s*(?:I\.\s?U\.?|l\.\s?U\.?|1U|lU|IUs)(?![a-z])/g, '$1 IU')
+    .replace(/(\d)\s*(?:mcg\.)/gi, '$1 mcg');
+  // common OCR slips in names
+  t = t.replace(/\bv[il1|]t[a@]?(?:m|rn)[il1|]n\b/gi, 'Vitamin')
+    .replace(/\bvitamin\s*8\s*-?\s*(\d{1,2})\b/gi, 'Vitamin B$1')
+    .replace(/\bvitamin\s*b\s*-?\s*l\s*2\b/gi, 'Vitamin B12')
+    .replace(/\bvitamin\s*b\s*-?\s*l\b/gi, 'Vitamin B1')
+    .replace(/\bvitamin\s*0\s*3\b/gi, 'Vitamin D3')
+    .replace(/\bvitamin\s*b\s+(\d{1,2})\b/gi, 'Vitamin B$1')
+    .replace(/\bvitamin\s*€/gi, 'Vitamin E').replace(/\blodine\b/g, 'Iodine').replace(/\blron\b/g, 'Iron')
+    .replace(/\bHCI\b/g, 'HCl').replace(/\b(Bio|Nia|Ribo|Thia)(?:rn|m)/g, '$1m');
+  return t;
+}
+
+// Find the first amount+unit outside parentheses. depth0 = paren depth carried in from earlier lines.
+// An amount after an unclosed "(" counts as outside (the bracket wraps onto the next line and the
+// amount sits in the next column), unless it directly follows "(" or "(from ...".
+function findAmount(line, depth0 = 0) {
+  AMT_RE.lastIndex = 0;
+  let m;
+  while ((m = AMT_RE.exec(line))) {
+    let d = depth0, openAt = -1;
+    for (let i = 0; i < m.index; i++) {
+      const c = line[i];
+      if (c === '(' || c === '[') { d++; openAt = i; } else if ((c === ')' || c === ']') && d > 0) d--;
+    }
+    if (d > 0) {
+      let d2 = d, closes = false;
+      for (let i = m.index + m[0].length; i < line.length; i++) {
+        const c = line[i];
+        if (c === '(' || c === '[') d2++; else if (c === ')' || c === ']') { d2--; if (d2 < d) { closes = true; break; } }
+      }
+      const lead = openAt >= 0 ? line.slice(openAt + 1, m.index) : line.slice(0, m.index);
+      if (closes || /^\s*(from|providing|supplying|containing|yielding|equivalent to|equiv\.?|as|of)?\s*$/i.test(lead)) continue;
+    }
+    return { index: m.index, end: m.index + m[0].length, num: m[1], unit: m[2] };
+  }
+  return null;
+}
+// Where the next ingredient starts within one line (two-column panels), or -1.
+function nextNameAt(s) {
+  let m = s.match(/\s{2,}(?=[A-Za-z][A-Za-z ,'\-()]{2,}\s+\d)/);
+  let at = m ? m.index : -1;
+  const m2 = s.match(/(%|[*†‡])\s+(?=[A-Z][a-z])/);
+  if (m2) { const i = m2.index + m2[1].length; if (at < 0 || i < at) at = i; }
+  return at;
+}
+function parenDelta(s) { let d = 0; for (const c of s) { if (c === '(' || c === '[') d++; else if (c === ')' || c === ']') d--; } return d; }
+function cleanFrag(s) {
+  return String(s || '')
+    .replace(/^[\s•·\-–—*>~"'.,:;_=»«°]+/, '')
+    .replace(/^[a-z]\s+(?=[A-Z])/, '')
+    .replace(/\s+$/, '')
+    .replace(/\s*[.…_=·]{2,}[\s.…_=·:\-–—]*$/, '')
+    .replace(/\s+[\-–—]+$/, '')
+    .replace(/[\s,:;=]+$/, '')
+    .replace(/\s{2,}/g, ' ').trim();
+}
+const startsKnown = s => { const x = stripName(cleanFrag(s)); return !!x && ALIASES.some(([re, k]) => k !== 'Probiotics' && re.test(x)); };
+// Does this line continue the previous (wrapped) name rather than start a new ingredient?
+function isCont(line) {
+  const s = cleanFrag(line);
+  if (/^[^\s(\[]*[)\]]/.test(s)) return true;           // "pantothenate)", "calcium) ..."
+  if (/^[(\[]/.test(s)) return true;                    // "(5,000 IU)", "[MK-7] from natto)"
+  if (/^[a-z]/.test(s) && !startsKnown(s)) return true; // lowercase, not an OCR'd "vitamin ..."
+  return false;
+}
+const joinFrag = (a, b) => (/[-\/]$/.test(a) && /^[a-z0-9]/i.test(b) ? a + b : a + ' ' + b).trim();
+const looksName = s => /[a-z]{2,}/i.test(s) && !/^\W*\d+\W*$/.test(s);
+const continues = s => /^[a-z(\[]/.test(s) || /^(and|or|as|from|providing|supplying|yielding|standardized|containing|with|plus)\b/i.test(s);
+const openEnd = s => parenDelta(s) > 0 || /[,(&+\-\/]$|\b(and|or|as|from|of|with|providing|plus)$/i.test(s);
+
+export function parseServing(t) {
+  const out = { servingSize: null, form: null, servingsPerContainer: null };
+  const ss = t.match(/serving\s*size\s*[:\-]?\s*(\d\s*\/\s*\d|\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)?\s*([^\n]*)/i);
+  if (ss) {
+    const raw = (ss[1] || '').toLowerCase().replace(/\s/g, '');
+    out.servingSize = raw.includes('/') ? raw.split('/')[0] / raw.split('/')[1] : WORDNUM[raw] || parseFloat(raw) || null;
+    out.form = guessForm(String(ss[2] || '').replace(/\(.*$/, '')) || guessForm(ss[2]);
+  }
+  if (!out.servingSize) {
+    const ap = t.match(/amount\s*per\s*(\d+|one|two|three|four)\s+([a-z ]+)/i);
+    if (ap) { out.servingSize = WORDNUM[ap[1].toLowerCase()] || +ap[1]; out.form = out.form || guessForm(ap[2]); }
+  }
+  const spc = t.match(/servings?\s*per\s*(?:container|bottle|package|pack|jar|box)?\s*[:\-]?\s*(?:about|approx\.?|approximately|~)?\s*(\d{1,4})/i)
+    // OCR typos such as "Sevings Per Contalner"
+    || t.match(/\bs[a-z]{3,8}\s*per\s*(?:c[o0]nt[a-z]{0,6}|bottle|package|pack|jar|box)\s*[:\-]?\s*(?:about|approx\.?|approximately|~)?\s*(\d{1,4})/i);
+  if (spc) out.servingsPerContainer = +spc[1];
+  return out;
+}
+
+export function parseLabel(text) {
+  const raw = String(text || '');
+  const t = normalizeOcrText(raw);
+  const sv = parseServing(t);
+  const out = {
+    servingSize: sv.servingSize || 1,
+    form: sv.form || guessForm(t.slice(0, 600)) || 'capsule',
+    servingsPerContainer: sv.servingsPerContainer,
+    ingredients: [], name: '', text: raw,
+  };
+  const lines = t.split('\n').map(l => l.replace(/\s+$/, '')).filter(l => l.trim());
+  // Try a few start points (after the facts-panel header, or from the top) and keep the best parse.
+  const HDR = /supplement\s*facts|nutrition\s*facts|amount\s*per|daily\s*value|serving\s*size|servings\s*per/i;
+  const facts = lines.findIndex(l => /supplement\s*facts|nutrition\s*facts/i.test(l));
+  const starts = new Set([facts >= 0 ? facts + 1 : 0]);
+  let lastHdr = -1;
+  for (let i = Math.max(0, facts); i < Math.min(lines.length, Math.max(0, facts) + 80); i++) {
+    if (HDR.test(lines[i]) && !findAmount(lines[i])) { lastHdr = i; if (starts.size < 4) starts.add(i + 1); }
+    else if (findAmount(lines[i]) && lastHdr >= 0) break;
+  }
+  if (lastHdr >= 0) starts.add(lastHdr + 1);
+  let best = null;
+  for (const st of starts) {
+    if (st >= lines.length) continue;
+    const r = parseLines(lines, st);
+    const score = r.length * 10 + r.filter(i => i.dv != null).length - st * 0.01;
+    if (!best || score > best.score) best = { score, r };
+  }
+  out.ingredients = best ? best.r : [];
+  out.name = guessName(out.ingredients);
+  if (out.servingsPerContainer) out.stock = Math.round(out.servingsPerContainer * out.servingSize);
+  return out;
+}
+
+function parseLines(lines, start) {
+  const ings = [];
+  let queue = [];          // pending name fragments without amounts (each: {text})
+  const orphans = [];      // amounts that appeared before any name (column-major OCR)
+  let prevWasAmount = false;
+  let seenAmount = false;
+  const last = () => ings[ings.length - 1];
+  const lastOpen = () => last() && parenDelta(last().name) > 0;
+  const addDetail = (ing, txt) => {
+    if (!ing || !txt) return;
+    if (parenDelta(ing.name) > 0 || (/^[a-z]/.test(txt) && !/\d/.test(txt) && txt.split(/\s+/).length <= 3 && !ing.detail)) ing.name = joinFrag(ing.name, txt);
+    else ing.detail = ing.detail ? joinFrag(ing.detail, txt) : txt;
+  };
+
+  function pushIng(name, amt, rest) {
+    name = cleanFrag(name).replace(/^includes?\s*$/i, 'Added sugars');
+    const amount = parseFloat(String(amt.num).replace(/,/g, ''));
+    if (!isFinite(amount) || amount <= 0) return null;
+    let unit = normUnit(amt.unit);
+    if (/^grams?$/i.test(amt.unit)) unit = 'g';
+    let dv = null;
+    const tail = String(rest || '');
+    const r = tail.replace(/\([^)]*\)/g, ' ');
+    const dm = r.match(/(?:^|[\s(])(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%\s*[*†‡]*\s*$/) || r.replace(/\(.*$/, '').match(/^[^a-z]*?(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%/i);
+    if (dm) dv = /</.test(dm[1]) ? 0.5 : parseFloat(dm[1].replace(/,/g, ''));
+    else if (/[*†‡]\s*$/.test(r) || /^\s*[*†‡]/.test(r)) dv = '*';
+    const ing = { name, amount, unit, dv };
+    if (parenDelta(tail) > 0) ing.tailOpen = parenDelta(tail);
+    ings.push(ing);
+    return ing;
+  }
+
+  for (let li = start; li < lines.length; li++) {
+    let line = lines[li];
+    const trimmed = line.trim();
+    if (seenAmount && END_RE.test(trimmed)) break;
+    if (!seenAmount && END_RE.test(trimmed) && /other ingredients|ingredients\s*:|percent daily|not established/i.test(trimmed)) continue;
+    if (SKIP_RE.test(trimmed)) { prevWasAmount = false; continue; }
+    // "Includes 3 g Added Sugars" has its amount in the middle
+    const inc = trimmed.match(/^includes?\s+(\d+(?:\.\d+)?)\s*g\s+added\s+sugars?(.*)$/i);
+    if (inc) { pushIng('Added sugars', { num: inc[1], unit: 'g' }, inc[2]); seenAmount = true; prevWasAmount = true; continue; }
+    if (DV_ONLY_RE.test(trimmed) || MARK_ONLY_RE.test(trimmed)) {
+      const dvm = trimmed.match(/(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%/);
+      const dv = dvm ? (/</.test(dvm[1]) ? 0.5 : parseFloat(dvm[1].replace(/,/g, ''))) : '*';
+      const target = prevWasAmount && last() && last().dv == null ? last() : ings.find(x => x.dv == null);
+      if (target) target.dv = dv;
+      continue;
+    }
+    // A line may hold several ingredients side by side (two-column panels).
+    const cont = isCont(line);
+    let depth = !cont ? 0 : queue.length ? Math.max(0, parenDelta(queue.map(q => q.text).join(' '))) : (lastOpen() ? parenDelta(last().name) : 0);
+    let rest = line, handled = false, guard = 0;
+    while (rest.trim() && guard++ < 6) {
+      const a = findAmount(rest, depth);
+      if (!a) break;
+      handled = true; seenAmount = true;
+      const before = cleanFrag(rest.slice(0, a.index));
+      let after = rest.slice(a.end);
+      // remainder up to the next name (keeps "(5,000 IU) 625%" with this ingredient)
+      const nextName = nextNameAt(after);
+      const tail = nextName >= 0 ? after.slice(0, nextName) : after;
+      rest = nextName >= 0 ? after.slice(nextName) : '';
+      let name;
+      if (depth > 0 && cont && lastOpen() && !queue.length) {
+        // still inside the previous ingredient's parenthesis: e.g. "(from 1,500 mg ...) 600 mg"
+        last().name = joinFrag(last().name, before); name = null;
+      } else if (!before || !looksName(before)) {
+        if (queue.length) name = queue.shift().text;
+        else if (before && /^\(/.test(before)) name = null;
+        else { orphans.push({ amt: a, tail }); name = null; }
+      } else if (queue.length) {
+        const q = queue[queue.length - 1].text;
+        if ((openEnd(q) && !startsKnown(before)) || isCont(before)) {
+          const joined = joinFrag(q, before);
+          const lead = queue.slice(0, -1).map(x => x.text);
+          queue = [];
+          if (lead.length) { if (last()) lead.forEach(x => addDetail(last(), x)); }
+          name = joined;
+        } else {
+          // complete-looking leftovers belong to the previous ingredient (blend members, notes)
+          if (last()) queue.forEach(x => addDetail(last(), x.text));
+          queue = [];
+          name = before;
+        }
+      } else name = before;
+      if (name != null) pushIng(name, a, tail);
+      depth = 0;
+    }
+    if (handled) { prevWasAmount = true; continue; }
+    prevWasAmount = false;
+    // text-only line: a name waiting for its amount, or a continuation of the previous ingredient
+    const frag = cleanFrag(line);
+    if (!frag || !looksName(frag)) continue;
+    const qLast = queue[queue.length - 1];
+    if (qLast && ((openEnd(qLast.text) && !startsKnown(frag)) || cont)) { qLast.text = joinFrag(qLast.text, frag); continue; }
+    if (!queue.length && last() && cont) {
+      if (last().tailOpen > 0) { last().tailOpen += parenDelta(frag); const dm = frag.match(/(\d[\d,]*)\s*%\s*[*†‡]?\s*$/); if (dm && last().dv == null) last().dv = +dm[1].replace(/,/g, ''); continue; }
+      addDetail(last(), frag); continue;
+    }
+    queue.push({ text: frag });
+  }
+  // amounts that came before their names (column-major text): pair them up in order
+  if (orphans.length && queue.length) {
+    const n = Math.min(orphans.length, queue.length);
+    for (let i = 0; i < n; i++) pushIng(queue[i].text, orphans[i].amt, orphans[i].tail);
+    queue = queue.slice(n);
+  }
+  // leftover text (e.g. strains listed under a probiotic blend) describes the last ingredient
+  if (queue.length && last()) queue.forEach(x => addDetail(last(), x.text));
+  // tidy names, drop duplicates and junk
+  const seen = new Set();
+  for (const ing of ings) {
+    ing.name = tidyName(ing.name);
+    if (ing.detail) ing.detail = cleanFrag(ing.detail);
+    const k = (ing.name + '|' + ing.amount + '|' + ing.unit).toLowerCase();
+    if (!ing.name || ing.name.length < 2 || seen.has(k) || /^(each|per|amount|size|total|serving)$/i.test(ing.name)) { ing.drop = true; continue; }
+    seen.add(k);
+    const chk = dvCheck(ing);
+    if (chk) {
+      Object.assign(ing, chk);
+      // a lost decimal point ("12 mg" for 1.2 mg) is the most common misread: fix it, keep the flag
+      if (chk.fix && Math.abs(ing.amount / chk.fix - 10) < 1e-9 && Number.isInteger(ing.amount)) {
+        ing.orig = ing.amount; ing.amount = chk.fix;
+        ing.check = `Read as ${fmtNum(ing.orig)} ${ing.unit}; changed to ${fmtNum(ing.amount)} to match the label's ${fmtNum(ing.dv)}% DV. Please confirm.`;
+        delete ing.fix;
+      }
+    }
+  }
+  return ings.filter(i => !i.drop && canonKey(i.name) !== 'Calories').map(({ drop, tailOpen, ...i }) => i);
+}
+
+function tidyName(n) {
+  n = cleanFrag(n).replace(/\s+([),\]])/g, '$1').replace(/([(\[])\s+/g, '$1');
+  // balance a dangling "(" left by OCR
+  const d = parenDelta(n);
+  if (d > 0) n += ')'.repeat(d);
+  if (d < 0) n = n.replace(/\)/, '');
+  // Title-ish case for ALL CAPS OCR text
+  if (n === n.toUpperCase() && /[A-Z]{4}/.test(n)) n = n.toLowerCase().replace(/(^|[\s(\-\/])([a-z])/g, (m, a, c) => a + c.toUpperCase()).replace(/\b(As|And|Of|From|Or|With)\b/g, w => w.toLowerCase());
+  return n.replace(/\bvitamin\b/gi, 'Vitamin').replace(/\b(b\d{1,2}|d3|d2|k1|k2)\b/gi, w => w.toUpperCase());
+}
+
+/* Compare the amount with the label's own %DV to catch misread numbers. */
+export function dvCheck(ing) {
+  if (typeof ing.dv !== 'number' || ing.dv < 2) return null;
+  const key = canonKey(ing.name), r = NUTRIENTS[key];
+  if (!r || !r.dv) return null;
+  const c = toCanon(ing.amount, ing.unit, key, ing.name);
+  if (c.fam !== 'mass') return null;
+  const pct = c.v / (r.dv * MASS[r.unit]) * 100;
+  const close = p => Math.abs(p - ing.dv) <= Math.max(2, ing.dv * 0.12);
+  if (close(pct)) return null;
+  if (r.old) {
+    const [od, ou] = r.old;
+    const oc = toCanon(od, ou, key, ing.name);
+    if (oc.v && close(c.v / oc.v * 100)) return null;
+  }
+  // Suggest a fix when a decimal point or digit was probably lost
+  const expected = ing.dv / 100 * r.dv * MASS[r.unit]; // base units
+  for (const f of [10, 100, 1000, 0.1, 0.01, 0.001]) {
+    if (close(c.v / f / (r.dv * MASS[r.unit]) * 100)) {
+      return { check: `Label says ${fmtNum(ing.dv)}% DV, which matches ${fmtNum(ing.amount / f)} ${ing.unit}`, fix: +(ing.amount / f).toPrecision(6) };
+    }
+  }
+  const exp = inUnit(expected, normUnit(ing.unit) in DIV ? normUnit(ing.unit) : r.unit);
+  return { check: `Doesn't match the label's ${fmtNum(ing.dv)}% DV (≈ ${fmtNum(exp)} ${normUnit(ing.unit) in DIV ? normUnit(ing.unit) : r.unit}). Please check.` };
+}
+
+export function shortName(name) {
+  let s = String(name || '').replace(/[®™*†‡]/g, '').trim();
+  const key = canonKey(s);
+  const inner = (s.match(/\(\s*as\s+([^)]+)\)/i) || [])[1];
+  const base = s.replace(/\s*\([^)]*\)?/g, '').replace(/\s+(as|from)\s.*$/i, '').trim();
+  const mineral = ['Magnesium', 'Zinc', 'Iron', 'Calcium', 'Selenium', 'Copper', 'Chromium', 'Potassium', 'Manganese'].includes(key);
+  if (mineral && inner && new RegExp('^' + key, 'i').test(inner.trim())) return inner.trim().replace(/\b[a-z]/g, c => c.toUpperCase()).replace(/\b(And|Of|With)\b/g, w => w.toLowerCase());
+  return base || key;
+}
+export function guessName(ings) {
+  const real = ings.filter(i => !(NUTRIENTS[canonKey(i.name)] || {}).macro);
+  const keys = [...new Set(real.map(i => canonKey(i.name, i.unit)))];
+  if (!keys.length) return '';
+  const vitMin = keys.filter(k => NUTRIENTS[k] && !NUTRIENTS[k].macro).length;
+  const bs = keys.filter(k => /\(B\d\)|B6|B12/.test(k)).length;
+  if (vitMin >= 9) return 'Multivitamin';
+  if (bs >= 5 && bs >= keys.length - 2) return 'B Complex';
+  if (keys.length === 1) return keys[0] === 'Probiotics' ? 'Probiotic' : shortName(real[0].name);
+  const label = i => {
+    const k = canonKey(i.name, i.unit);
+    if (/^vitamin /i.test(k)) return String(i.name).replace(/\s*\([^)]*\)?/g, '').replace(/\s+(as|from)\s.*$/i, '').trim() || k;
+    return k.replace(/\s*\(B\d+\)$/, '');
+  };
+  const seen = new Set(), names = [];
+  for (const i of real) { const k = canonKey(i.name, i.unit); if (!seen.has(k)) { seen.add(k); names.push(label(i)); } }
+  if (names.length <= 3) {
+    if (names.every(n => /^vitamin /i.test(n))) return names[0] + ' + ' + names.slice(1).map(n => n.replace(/^vitamin /i, '')).join(' + ');
+    return names.join(' + ');
+  }
+  const two = /^vitamin /i.test(names[0]) && /^vitamin /i.test(names[1]) ? `${names[0]} + ${names[1].replace(/^vitamin /i, '')}` : `${names[0]} + ${names[1]}`;
+  return `${two} + ${names.length - 2} more`;
+}
+
+/* ------------------------------------------------------- supplements & logs */
+export const ingList = s => (s.ingredients || []).filter(i => i && i.name && isFinite(+i.amount) && +i.amount > 0);
+// Definition in force at time ts (supports "formula changed" history).
+export function defAt(s, ts) {
+  if (s.past && s.past.length) for (const p of s.past) if (ts < p.until) return p;
+  return s;
+}
+// Per-unit canonical amounts for one definition, cached by object identity.
+const perUnitCache = new WeakMap();
+export function perUnit(def) {
+  const hit = perUnitCache.get(def);
+  if (hit && hit.ings === def.ingredients && hit.ss === def.servingSize) return hit.val;
+  let c;
+  const ss = +def.servingSize > 0 ? +def.servingSize : 1;
+  c = ingList(def).map(i => {
+    const key = canonKey(i.name, i.unit);
+    const k = toCanon(+i.amount / ss, i.unit, key, i.name);
+    return { key, fam: k.fam, v: k.v, ulv: k.ulv, name: i.name };
+  });
+  perUnitCache.set(def, { ings: def.ingredients, ss: def.servingSize, val: c });
+  return c;
+}
+export const logUnits = l => l.items.reduce((a, i) => a + (+i.q || 0), 0);
+
+export function firstActivity(S) {
+  let t = Infinity;
+  for (const l of S.logs) if (l.ts < t) t = l.ts;
+  for (const c of S.checkins || []) if (c.ts < t) t = c.ts;
+  return t === Infinity ? null : t;
+}
+
+/* Stats for a period. opts: { days: 7|30|90|365|0(all), now } */
+export function computeStats(S, opts = {}) {
+  const now = opts.now ?? Date.now();
+  const first = firstActivity(S) ?? now;
+  let from = opts.days ? startOfDay(addDays(now, -(opts.days - 1))) : startOfDay(first);
+  if (from < startOfDay(first)) from = startOfDay(first);
+  const to = now;
+  const days = dayRange(from, to), N = days.length;
+  const idx = new Map(days.map((d, i) => [d, i]));
+  const byId = new Map(S.supps.map(s => [s.id, s]));
+  const logs = S.logs.filter(l => l.ts >= from && l.ts <= to + DAY).sort((a, b) => a.ts - b.ts);
+  const unitsPerDay = new Array(N).fill(0);
+  const ing = new Map();
+  const sup = new Map();
+  for (const l of logs) {
+    const di = idx.get(dayKey(l.ts));
+    if (di == null) continue;
+    for (const it of l.items) {
+      const q = +it.q || 0;
+      if (!q) continue;
+      unitsPerDay[di] += q;
+      let su = sup.get(it.s);
+      if (!su) sup.set(it.s, su = { sid: it.s, units: 0, perDay: new Array(N).fill(0), times: [] });
+      su.units += q; su.perDay[di] += q; su.times.push(minutesOfDay(l.ts));
+      const s = byId.get(it.s);
+      if (!s) continue;
+      for (const p of perUnit(defAt(s, l.ts))) {
+        const k = p.key + '|' + p.fam;
+        let e = ing.get(k);
+        if (!e) ing.set(k, e = { k, key: p.key, fam: p.fam, total: 0, perDay: new Array(N).fill(0), ulDay: new Array(N).fill(0), sources: new Map(), names: new Set() });
+        e.total += p.v * q; e.perDay[di] += p.v * q; e.ulDay[di] += p.ulv * q;
+        e.sources.set(it.s, (e.sources.get(it.s) || 0) + p.v * q);
+        e.names.add(p.name);
+      }
+    }
+  }
+  const ings = [...ing.values()].map(e => {
+    const daysTaken = e.perDay.filter(v => v > 0).length;
+    let max = 0, maxDay = null, ulMax = 0, ulDays = 0;
+    e.perDay.forEach((v, i) => { if (v > max) { max = v; maxDay = days[i]; } });
+    const r = NUTRIENTS[e.key];
+    const ulBase = r && r.ul && e.fam === 'mass' ? r.ul * MASS[r.unit] : null;
+    e.ulDay.forEach(v => { if (v > ulMax) ulMax = v; if (ulBase && v > ulBase * 1.0001) ulDays++; });
+    const avg = e.total / N;
+    return {
+      k: e.k, key: e.key, fam: e.fam, unit: displayUnit(e.key, e.fam, Math.max(max, avg)),
+      total: e.total, avg, avgTaken: daysTaken ? e.total / daysTaken : 0, daysTaken, max, maxDay, perDay: e.perDay,
+      dvPct: refPct(e.key, e.fam, avg, 'dv'), ulPct: ulBase ? ulMax / ulBase * 100 : null, ulDays,
+      overUL: !!ulBase && ulDays > 0,
+      sources: [...e.sources.entries()].map(([sid, v]) => ({ sid, v, pct: e.total ? v / e.total * 100 : 0 })).sort((a, b) => b.v - a.v),
+      macro: !!(r && r.macro), known: !!r,
+    };
+  }).sort((a, b) => (a.macro - b.macro) || (b.dvPct ?? -1) - (a.dvPct ?? -1) || a.key.localeCompare(b.key));
+  const supps = [...sup.values()].map(su => {
+    const t = su.times.slice().sort((a, b) => a - b);
+    const daysTaken = su.perDay.filter(v => v > 0).length;
+    return { ...su, daysTaken, avgPerDay: su.units / N, avgOnDays: daysTaken ? su.units / daysTaken : 0, adherence: daysTaken / N, typicalMin: t.length ? t[Math.floor(t.length / 2)] : null, timesPerDay: su.times.length / Math.max(1, daysTaken) };
+  }).sort((a, b) => b.daysTaken - a.daysTaken || b.units - a.units);
+  const daysLogged = unitsPerDay.filter(v => v > 0).length;
+  let streak = 0;
+  for (let i = N - 1; i >= 0; i--) { if (unitsPerDay[i] > 0) streak++; else if (i === N - 1) continue; else break; }
+  const checks = (S.checkins || []).filter(c => c.ts >= from && c.ts <= to + DAY);
+  return { from, to, days, N, logs, unitsPerDay, daysLogged, streak, ings, supps, checks, byId };
+}
+
+/* Things worth raising with a provider (factual comparisons only, no advice). */
+export function insights(S, st) {
+  const out = [];
+  for (const i of st.ings) if (i.overUL) {
+    const r = NUTRIENTS[i.key];
+    out.push({ kind: 'ul', key: i.key, text: `${i.key} was above the adult upper limit (${fmtNum(r.ul)} ${r.unit}) on ${plural(i.ulDays, 'day')}; highest ${fmtAmount(i.max, i.unit)}.` });
+  }
+  for (const i of st.ings) if (i.known && !i.macro && i.sources.length > 1) {
+    const names = i.sources.map(x => (st.byId.get(x.sid) || {}).name || 'removed item');
+    out.push({ kind: 'overlap', key: i.key, text: `${i.key} comes from ${names.length} products: ${names.join(', ')}.` });
+  }
+  return out;
+}
+
+/* First/last time each supplement was taken (all data). */
+export function regimenDates(S) {
+  const m = new Map();
+  for (const l of S.logs) for (const it of l.items) {
+    if (!(+it.q > 0)) continue;
+    const e = m.get(it.s);
+    if (!e) m.set(it.s, { first: l.ts, last: l.ts, n: 1 });
+    else { if (l.ts < e.first) e.first = l.ts; if (l.ts > e.last) e.last = l.ts; e.n++; }
+  }
+  return m;
+}
+
+/* Check-in metrics */
+export const DEFAULT_METRICS = [
+  { k: 'energy', l: 'Energy' }, { k: 'mood', l: 'Mood' }, { k: 'sleep', l: 'Sleep quality' },
+  { k: 'digestion', l: 'Digestion' }, { k: 'pain', l: 'Pain', low: true },
+];
+export const metricsOf = S => (S.settings && S.settings.metrics) || DEFAULT_METRICS;
+export function dailyMetric(checks, days, k) {
+  const sum = new Map(), cnt = new Map();
+  for (const c of checks) if (c[k]) { const d = dayKey(c.ts); sum.set(d, (sum.get(d) || 0) + c[k]); cnt.set(d, (cnt.get(d) || 0) + 1); }
+  return days.map(d => cnt.get(d) ? sum.get(d) / cnt.get(d) : null);
+}
+const mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+/* Average rating on days with vs. without each supplement, and before vs. after starting it. */
+export const joinNames = a => a.length < 2 ? (a[0] || '') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
+export function compareMetrics(S, st, minN = 3) {
+  const rows = [];
+  const metrics = metricsOf(S);
+  const dates = regimenDates(S);
+  const daily = new Map(metrics.map(m => [m.k, dailyMetric(st.checks, st.days, m.k)]));
+  // Supplements taken on exactly the same days give identical comparisons: report them once, together.
+  const groups = new Map();
+  for (const su of st.supps) {
+    const s = st.byId.get(su.sid); if (!s) continue;
+    const key = su.perDay.map(v => (v > 0 ? 1 : 0)).join('');
+    if (!groups.has(key)) groups.set(key, { sids: [], names: [], perDay: su.perDay });
+    const g = groups.get(key); g.sids.push(su.sid); g.names.push(s.name);
+  }
+  for (const g of groups.values()) {
+    for (const m of metrics) {
+      const w = [], wo = [];
+      daily.get(m.k).forEach((v, i) => { if (v != null) (g.perDay[i] > 0 ? w : wo).push(v); });
+      if (w.length >= minN && wo.length >= minN) rows.push({ type: 'with', sid: g.sids[0], sids: g.sids, name: joinNames(g.names), metric: m, a: mean(w), b: mean(wo), na: w.length, nb: wo.length, d: (mean(w) - mean(wo)) * (m.low ? -1 : 1) });
+    }
+  }
+  const allChecks = S.checkins || [];
+  for (const su of st.supps) {
+    const s = st.byId.get(su.sid); if (!s) continue;
+    const dt = dates.get(su.sid);
+    if (!dt || dt.first <= st.from + 7 * DAY) continue;
+    for (const m of metrics) {
+      const before = allChecks.filter(c => c[m.k] && c.ts < dt.first && c.ts >= dt.first - 21 * DAY).map(c => c[m.k]);
+      const after = allChecks.filter(c => c[m.k] && c.ts >= dt.first && c.ts < dt.first + 21 * DAY).map(c => c[m.k]);
+      if (before.length >= minN && after.length >= minN) rows.push({ type: 'start', sid: su.sid, sids: [su.sid], name: s.name, metric: m, a: mean(after), b: mean(before), na: after.length, nb: before.length, d: (mean(after) - mean(before)) * (m.low ? -1 : 1), since: dt.first });
+    }
+  }
+  return rows.sort((x, y) => Math.abs(y.d) - Math.abs(x.d));
+}
+
+/* ------------------------------------------------------------- exports */
+const csvCell = v => { v = v == null ? '' : String(v); return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+export const toCSV = rows => '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+export const isoLocal = ts => { const d = new Date(ts); return `${dayKey(ts)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const round = (n, sig = 5) => (n ? +n.toPrecision(sig) : 0);
+
+export function csvLog(S, from = 0) {
+  const byId = new Map(S.supps.map(s => [s.id, s]));
+  const rows = [['date', 'time', 'supplement', 'brand', 'quantity', 'form', 'ingredient_on_label', 'ingredient', 'amount', 'unit', 'note']];
+  for (const l of [...S.logs].filter(l => l.ts >= from).sort((a, b) => a.ts - b.ts)) for (const it of l.items) {
+    const s = byId.get(it.s), def = s ? defAt(s, l.ts) : null;
+    const [d, t] = isoLocal(l.ts).split(' ');
+    const base = [d, t, s ? s.name : '(removed)', s && s.brand, it.q, s ? formWord(s.form, it.q) : ''];
+    const ss = def && +def.servingSize > 0 ? +def.servingSize : 1;
+    const list = def ? ingList(def) : [];
+    if (!list.length) rows.push([...base, '', '', '', '', l.note]);
+    for (const i of list) rows.push([...base, i.name, canonKey(i.name, i.unit), round(+i.amount / ss * it.q), normUnit(i.unit), l.note]);
+  }
+  return toCSV(rows);
+}
+export function csvDaily(S, st) {
+  const cols = st.ings;
+  const rows = [['date', 'units_taken', ...cols.map(i => `${i.key} (${i.unit})`)]];
+  st.days.forEach((d, idx) => rows.push([d, st.unitsPerDay[idx], ...cols.map(i => round(inUnit(i.perDay[idx], i.unit)))]));
+  return toCSV(rows);
+}
+export function csvRegimen(S, st) {
+  const dates = regimenDates(S);
+  const rows = [['supplement', 'brand', 'form', 'units_per_serving', 'ingredient_on_label', 'ingredient', 'amount_per_serving', 'unit', 'avg_units_per_day', 'days_taken', 'days_in_period', 'first_taken', 'last_taken', 'archived', 'notes']];
+  for (const s of S.supps) {
+    const su = st.supps.find(x => x.sid === s.id), dt = dates.get(s.id);
+    const tail = [su ? round(su.avgPerDay, 3) : 0, su ? su.daysTaken : 0, st.N, dt ? dayKey(dt.first) : '', dt ? dayKey(dt.last) : '', s.archived ? 'yes' : '', s.notes];
+    const list = ingList(s);
+    if (!list.length) rows.push([s.name, s.brand, s.form, s.servingSize, '', '', '', '', ...tail]);
+    for (const i of list) rows.push([s.name, s.brand, s.form, s.servingSize, i.name, canonKey(i.name, i.unit), +i.amount, normUnit(i.unit), ...tail]);
+  }
+  return toCSV(rows);
+}
+export function csvTotals(S, st) {
+  const rows = [['ingredient', 'avg_per_day', 'avg_on_days_taken', 'highest_day', 'unit', 'days_taken', 'days_in_period', 'percent_daily_value', 'daily_value', 'upper_limit', 'days_above_upper_limit', 'sources']];
+  for (const i of st.ings) {
+    const r = NUTRIENTS[i.key];
+    rows.push([i.key, round(inUnit(i.avg, i.unit), 4), round(inUnit(i.avgTaken, i.unit), 4), round(inUnit(i.max, i.unit), 4), i.unit, i.daysTaken, st.N,
+      i.dvPct != null ? Math.round(i.dvPct) : '', r && r.dv ? `${r.dv} ${r.unit}` : '', r && r.ul ? `${r.ul} ${r.unit}` : '', i.ulPct != null ? i.ulDays : '',
+      i.sources.map(x => `${(st.byId.get(x.sid) || {}).name || 'removed'} ${Math.round(x.pct)}%`).join('; ')]);
+  }
+  return toCSV(rows);
+}
+export function csvCheckins(S) {
+  const ms = metricsOf(S);
+  return toCSV([['date', 'time', ...ms.map(m => m.k + (m.low ? '_1none_5severe' : '_1poor_5great')), 'note'],
+    ...[...(S.checkins || [])].sort((a, b) => a.ts - b.ts).map(c => { const [d, t] = isoLocal(c.ts).split(' '); return [d, t, ...ms.map(m => c[m.k] ?? ''), c.note]; })]);
+}
+export const fmtClock = min => { if (min == null) return ''; const h = Math.floor(min / 60), m = min % 60; return `${(h % 12) || 12}${m ? ':' + pad(m) : ''} ${h < 12 ? 'AM' : 'PM'}`; };
+export function fmtDate(ts, opts) {
+  const d = new Date(ts), M = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return `${M[d.getMonth()]} ${d.getDate()}${opts && opts.year === false ? '' : ', ' + d.getFullYear()}`;
+}
+export function textSummary(S, st, opts = {}) {
+  const L = [];
+  const dates = regimenDates(S);
+  L.push(`Supplement summary${opts.name ? ' for ' + opts.name : ''}`);
+  L.push(`${fmtDate(st.from)} to ${fmtDate(st.to)} (${st.N} days). Supplements logged on ${st.daysLogged} of ${st.N} days.`);
+  L.push('');
+  L.push('What I take:');
+  const active = st.supps.filter(su => st.byId.get(su.sid));
+  if (!active.length) L.push('- nothing logged in this period');
+  for (const su of active) {
+    const s = st.byId.get(su.sid);
+    const dt = dates.get(su.sid);
+    L.push(`- ${s.name}${s.brand ? ' (' + s.brand + ')' : ''}: ${fmtNum(su.avgOnDays, 1)} ${formWord(s.form, su.avgOnDays)} a day on ${su.daysTaken} of ${st.N} days${su.typicalMin != null ? ', usually ~' + fmtClock(Math.round(su.typicalMin / 30) * 30) : ''}${dt && dt.first >= st.from ? ', started ' + fmtDate(dt.first, { year: false }) : ''}`);
+  }
+  L.push('');
+  L.push('Average daily intake from supplements (food not included):');
+  for (const i of st.ings.filter(x => !x.macro)) {
+    const r = NUTRIENTS[i.key];
+    const bits = [];
+    if (i.dvPct != null) bits.push(`${fmtNum(i.dvPct, 0)}% DV`);
+    if (i.overUL) bits.push(`above UL of ${fmtNum(r.ul)} ${r.unit} on ${plural(i.ulDays, 'day')}`);
+    L.push(`- ${i.key}: ${fmtAmount(i.avg, i.unit)}${bits.length ? ' (' + bits.join('; ') + ')' : ''}`);
+  }
+  const ins = insights(S, st).filter(x => x.kind === 'overlap');
+  if (ins.length) { L.push(''); L.push('From more than one product:'); ins.forEach(x => L.push('- ' + x.text)); }
+  if (st.checks.length) {
+    L.push(''); L.push('How I felt (average, 1-5):');
+    for (const m of metricsOf(S)) { const xs = st.checks.filter(c => c[m.k]).map(c => c[m.k]); if (xs.length) L.push(`- ${m.l}: ${fmtNum(mean(xs), 1)}${m.low ? ' (1 = none, 5 = severe)' : ''} from ${plural(xs.length, 'rating')}`); }
+  }
+  L.push(''); L.push('DV = FDA Daily Value; UL = adult upper limit (National Academies/NIH). Amounts are from supplement labels.');
+  return L.join('\n');
+}
+
+/* ------------------------------------------------------------ state */
+export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], settings: { lastBackup: 0 } });
+export function migrate(d) {
+  const S = Object.assign(blankState(), d || {});
+  S.settings = Object.assign({ lastBackup: 0 }, S.settings || {});
+  if (!d || d.version !== 2) {
+    S.logs = (S.logs || []).map(l => ({ id: l.id || uid(), ts: l.ts, note: l.note, items: (l.items || []).map(i => ({ s: i.s ?? i.sid, q: +(i.q ?? i.qty) || 0 })).filter(i => i.s && i.q) }));
+    S.supps = (S.supps || []).map(s => { const { photo, ...rest } = s; return { ...rest, thumb: s.thumb || photo || null }; });
+    S.version = 2;
+  }
+  for (const s of S.supps) { s.ingredients = s.ingredients || []; s.servingSize = +s.servingSize > 0 ? +s.servingSize : 1; s.form = s.form || 'capsule'; }
+  S.logs = S.logs.filter(l => l && isFinite(l.ts) && Array.isArray(l.items));
+  S.checkins = (S.checkins || []).filter(c => c && isFinite(c.ts));
+  S.routines = (S.routines || []).filter(r => r && r.items);
+  return S;
+}
+// Most recent earlier log taken around the same time of day (for "repeat" suggestions).
+export function similarLog(S, now = Date.now(), windowMin = 150) {
+  const today = dayKey(now), nm = minutesOfDay(now);
+  let best = null;
+  for (const l of S.logs) {
+    if (dayKey(l.ts) === today) continue;
+    let dm = Math.abs(minutesOfDay(l.ts) - nm); dm = Math.min(dm, 1440 - dm);
+    if (dm <= windowMin && (!best || l.ts > best.ts)) best = l;
+  }
+  return best;
+}
+// Order for the quick-log list: what is usually taken around now first.
+export function quickOrder(S, now = Date.now()) {
+  const nm = minutesOfDay(now), since = now - 45 * DAY;
+  const near = new Map(), all = new Map(), usual = new Map();
+  for (const l of S.logs) {
+    if (l.ts < since) continue;
+    let dm = Math.abs(minutesOfDay(l.ts) - nm); dm = Math.min(dm, 1440 - dm);
+    for (const it of l.items) {
+      all.set(it.s, (all.get(it.s) || 0) + 1);
+      if (dm <= 150) near.set(it.s, (near.get(it.s) || 0) + 1);
+      const u = usual.get(it.s) || new Map(); u.set(it.q, (u.get(it.q) || 0) + 1); usual.set(it.s, u);
+    }
+  }
+  const act = S.supps.filter(s => !s.archived);
+  const order = act.slice().sort((a, b) => (near.get(b.id) || 0) - (near.get(a.id) || 0) || (all.get(b.id) || 0) - (all.get(a.id) || 0) || (a.order ?? 1e9) - (b.order ?? 1e9) || a.name.localeCompare(b.name));
+  const usualQty = id => { const u = usual.get(id); if (!u) return 1; return [...u.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]; };
+  return { order, usualQty };
+}

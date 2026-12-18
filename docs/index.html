@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Supps</title>
+<meta name="description" content="Private supplement log. Scan labels, log doses with one tap, see your daily intake. Data stays on your phone.">
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Supps">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="css/app.css">
+<link rel="modulepreload" href="js/core.js">
+<link rel="modulepreload" href="js/ui.js">
+<link rel="modulepreload" href="js/store.js">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <div style="min-width:0">
+      <h1 id="title">Supps</h1>
+      <div id="subtitle" hidden></div>
+    </div>
+    <div id="actions"></div>
+  </header>
+  <main id="view" tabindex="-1">
+    <div id="boot" class="empty" style="padding-top:20vh;text-align:center;color:var(--muted)">Loading…</div>
+  </main>
+  <div id="dock" hidden></div>
+  <nav id="tabs" aria-label="Sections">
+    <button type="button" data-tab="log" class="on"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="5"/><path d="M8.5 12.2l2.4 2.4 4.8-5"/></svg>Today</button>
+    <button type="button" data-tab="stats"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V11M10 20V5M16 20v-8M21.5 20h-19"/></svg>Stats</button>
+    <button type="button" data-tab="history"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>History</button>
+    <button type="button" data-tab="supps"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.6" y="8.4" width="18.8" height="7.2" rx="3.6" transform="rotate(-40 12 12)"/><path d="M9.3 8.9l5.4 6.4"/></svg>Supplements</button>
+  </nav>
+</div>
+<div id="sheet-wrap" hidden>
+  <div id="sheet-bg"></div>
+  <div id="sheet" role="dialog" aria-modal="true"></div>
+</div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<input type="file" id="f-cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="f-lib" accept="image/*" hidden>
+<input type="file" id="f-json" accept="application/json,.json,text/plain" hidden>
+<script type="module" src="js/app.js"></script>
+<script>
+  // If the app can't start (very old iOS or a load error), say so instead of a blank screen.
+  setTimeout(function () {
+    if (window.__supps) return;
+    var b = document.getElementById('boot');
+    if (b) b.innerHTML = 'Supps couldn’t start.<br><small>It needs iOS 15 or newer. Try closing and reopening it.</small>';
+  }, 6000);
+</script>
+</body>
+</html>

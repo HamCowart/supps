@@ -1,0 +1,867 @@
+/* Supps: supplement log. All data stays on this device. */
+import * as C from './core.js';
+import * as store from './store.js';
+import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox, promptBox, barChart, sparkline } from './ui.js';
+
+const { fmtNum, plural, dayKey, DAY, NUTRIENTS, formWord } = C;
+let S = store.load();
+let tab = 'log', qty = {}, logWhen = null, search = '', statDays = 30, activeRoutine = null;
+let calMonth = null, selDay = null;
+const save = () => store.save(S);
+const byId = id => S.supps.find(s => s.id === id);
+const active = () => S.supps.filter(s => !s.archived);
+const fmtTime = ts => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const fmtDay = ts => {
+  const k = dayKey(ts);
+  if (k === dayKey(Date.now())) return 'Today';
+  if (k === dayKey(C.addDays(Date.now(), -1))) return 'Yesterday';
+  return new Date(ts).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+};
+const longDate = ts => new Date(ts).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+
+/* ---------- avatars ---------- */
+const SYM = { Magnesium: 'Mg', Zinc: 'Zn', Iron: 'Fe', Calcium: 'Ca', Selenium: 'Se', Potassium: 'K', Copper: 'Cu', Iodine: 'I', Chromium: 'Cr', Manganese: 'Mn', Boron: 'B', Lithium: 'Li' };
+function initials(name) {
+  const n = String(name || '?').trim();
+  const v = n.match(/^vit(?:amin|\.)?\s*([a-z])\s*-?\s*(\d{0,2})/i);
+  if (v) return (v[1] + v[2]).toUpperCase();
+  const k = C.canonKey(n);
+  if (SYM[k]) return SYM[k];
+  const w = n.replace(/[^A-Za-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  if (w.length > 1 && !/^\d/.test(w[1])) return (w[0][0] + w[1][0]).toUpperCase();
+  return (w[0] || '?').slice(0, 2).replace(/^./, c => c.toUpperCase());
+}
+const HUES = [172, 205, 228, 262, 292, 330, 14, 34, 52, 96, 140];
+function hue(s) { let h = 0; for (const c of String(s.name || s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return s.hue ?? HUES[h % HUES.length]; }
+const avatar = s => `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
+
+/* ---------- header / tabs ---------- */
+function header(title, sub = '', actions = '') {
+  $('#title').textContent = title;
+  $('#subtitle').textContent = sub;
+  $('#subtitle').hidden = !sub;
+  $('#actions').innerHTML = actions;
+}
+function render() {
+  $$('#tabs button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
+  $('#dock').hidden = true;
+  ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps })[tab]();
+}
+function go(t) { tab = t; $('#view').scrollTop = 0; render(); }
+$$('#tabs button').forEach(b => b.onclick = () => { if (tab === b.dataset.tab) $('#view').scrollTo({ top: 0, behavior: 'smooth' }); else go(b.dataset.tab); });
+
+/* ================================================================ LOG */
+const todayLogs = () => S.logs.filter(l => dayKey(l.ts) === dayKey(Date.now()));
+function takenToday(id) {
+  let n = 0, last = 0;
+  for (const l of todayLogs()) for (const it of l.items) if (it.s === id) { n += it.q; if (l.ts > last) last = l.ts; }
+  return n ? { n, last } : null;
+}
+function daysLeft(s) {
+  if (s.stock === '' || s.stock == null) return null;
+  const since = Date.now() - 14 * DAY;
+  let used = 0, first = Infinity;
+  for (const l of S.logs) if (l.ts >= since) for (const it of l.items) if (it.s === s.id) { used += it.q; first = Math.min(first, l.ts); }
+  if (!used) return null;
+  const days = Math.max(1, Math.min(14, (Date.now() - first) / DAY + 1));
+  return Math.floor(s.stock / (used / days));
+}
+function routineDone(r) {
+  const tot = {};
+  for (const l of todayLogs()) for (const it of l.items) tot[it.s] = (tot[it.s] || 0) + it.q;
+  const ids = Object.keys(r.items).filter(id => byId(id) && !byId(id).archived);
+  return ids.length > 0 && ids.every(id => (tot[id] || 0) >= r.items[id]);
+}
+let orderCache = null;
+function renderLog() {
+  const tl = todayLogs(), units = tl.reduce((a, l) => a + C.logUnits(l), 0);
+  header('Today', `${longDate(Date.now())} · ${tl.length ? `${plural(tl.length, 'log')}, ${plural(units, 'unit')}` : 'nothing logged yet'}`,
+    `<button class="pill" id="b-feel" aria-label="How do you feel?">${ic('smile')}Feel</button>`);
+  $('#b-feel').onclick = () => openCheckin();
+  const v = $('#view');
+  const acts = active();
+  if (!acts.length) {
+    v.innerHTML = installBanner() + `<div class="empty"><div class="art">${ic('pill')}</div><h2>Add your supplements</h2>
+      <p>Snap the <b>Supplement Facts</b> label and the ingredients fill in for you.</p>
+      <button class="btn" id="e-add" style="max-width:320px;margin:0 auto">${ic('camera')}Add a supplement</button>
+      <p class="small" style="margin-top:18px">Just looking? <button class="link" id="e-demo">Try it with sample data</button></p></div>`;
+    $('#e-add').onclick = () => openAdd();
+    $('#e-demo').onclick = loadDemo;
+    bindBanner();
+    return;
+  }
+  orderCache = C.quickOrder(S);
+  const sim = C.similarLog(S);
+  const chips = [
+    ...S.routines.map(r => `<button class="chip ${activeRoutine === r.id ? 'on' : ''} ${routineDone(r) && activeRoutine !== r.id ? 'done' : ''}" data-rt="${esc(r.id)}">${routineDone(r) ? '✓ ' : ''}${esc(r.name)}</button>`),
+    sim && !S.routines.length ? `<button class="chip ${activeRoutine === 'sim' ? 'on' : ''}" id="c-sim">${ic('repeat')}Same as ${esc(fmtDay(sim.ts))} ${esc(fmtTime(sim.ts))}</button>` : '',
+    `<button class="chip ghost" id="c-rt">${ic('plus')}${S.routines.length ? 'Routine' : 'Save as routine'}</button>`,
+  ].join('');
+  v.innerHTML = banners() +
+    `<div class="chips" role="toolbar" aria-label="Routines">${chips}</div>` +
+    (acts.length > 10 ? `<input class="search" id="q" type="search" placeholder="Search ${acts.length} supplements" value="${esc(search)}" autocomplete="off">` : '') +
+    `<div class="list" id="ql" role="list"></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">Tap a name to check it · +/− for amount · tap the number to type it</p>`;
+  bindBanner();
+  drawRows();
+  const list = $('#ql');
+  list.onclick = e => {
+    const row = e.target.closest('.row'); if (!row) return;
+    const id = row.dataset.id;
+    if (e.target.closest('.q')) return pickQty(id);
+    const b = e.target.closest('[data-d]');
+    if (b) setQty(id, Math.max(0, (qty[id] || 0) + +b.dataset.d));
+    else if (e.target.closest('.main, .av')) setQty(id, qty[id] ? 0 : orderCache.usualQty(id));
+  };
+  const q = $('#q'); if (q) q.oninput = () => { search = q.value; drawRows(); };
+  $$('[data-rt]', v).forEach(b => {
+    b.onclick = () => applyRoutine(b.dataset.rt);
+    let t; b.addEventListener('touchstart', () => { t = setTimeout(() => { t = 'fired'; manageRoutine(b.dataset.rt); }, 550); }, { passive: true });
+    b.addEventListener('touchend', e => { if (t === 'fired') e.preventDefault(); clearTimeout(t); });
+    b.addEventListener('touchmove', () => clearTimeout(t), { passive: true });
+    b.oncontextmenu = e => { e.preventDefault(); manageRoutine(b.dataset.rt); };
+  });
+  if ($('#c-sim')) $('#c-sim').onclick = () => { if (activeRoutine === 'sim') { qty = {}; activeRoutine = null; } else { qty = {}; for (const it of sim.items) if (byId(it.s) && !byId(it.s).archived) qty[it.s] = it.q; activeRoutine = 'sim'; } renderLog(); };
+  $('#c-rt').onclick = () => (Object.keys(qty).length ? saveRoutine() : routinesSheet());
+  dock();
+}
+function rowHtml(s) {
+  const n = qty[s.id] || 0, tt = takenToday(s.id), dl = daysLeft(s);
+  const bits = [];
+  if (tt) bits.push(`<span class="ok">✓ ${tt.n > 1 ? `${fmtNum(tt.n)} · ` : ''}${esc(fmtTime(tt.last))}</span>`);
+  if (dl != null && dl <= 7) bits.push(`<span class="low">${dl <= 0 ? 'Out of stock?' : `~${dl} day${dl === 1 ? '' : 's'} left`}</span>`);
+  if (!tt) bits.push(esc(s.brand ? s.brand : ingSummary(s)));
+  return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${bits.filter(Boolean).join(' · ') || esc(formWord(s.form, 1))}</div></div>
+    <div class="step"><button class="minus" data-d="-1" aria-label="One less ${esc(s.name)}">−</button><button class="q" aria-label="${esc(s.name)} amount">${fmtNum(n)}</button><button class="plus" data-d="1" aria-label="One more ${esc(s.name)}">+</button></div></div>`;
+}
+function ingSummary(s) {
+  const l = C.ingList(s);
+  if (!l.length) return formWord(s.form, 1);
+  if (l.length > 3) return `${l.length} ingredients`;
+  return l.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${fmtNum(+i.amount)} ${C.normUnit(i.unit)}`).join(' · ');
+}
+function drawRows() {
+  const q = search.trim().toLowerCase();
+  const rows = orderCache.order.filter(s => !q || `${s.name} ${s.brand || ''}`.toLowerCase().includes(q));
+  $('#ql').innerHTML = rows.map(rowHtml).join('') || `<div class="empty small" style="padding:20px">No match for “${esc(search)}”</div>`;
+}
+function setQty(id, n) {
+  n = Math.round(n * 100) / 100;
+  if (n > 0) qty[id] = n; else delete qty[id];
+  if (activeRoutine) activeRoutine = null, $$('.chip.on').forEach(c => c.classList.remove('on'));
+  const row = $(`.row[data-id="${CSS.escape(id)}"]`);
+  if (row) {
+    row.classList.toggle('sel', n > 0);
+    const qe = row.querySelector('.q'); qe.textContent = fmtNum(n);
+    qe.classList.remove('bump'); void qe.offsetWidth; qe.classList.add('bump');
+  }
+  dock();
+}
+function pickQty(id) {
+  const s = byId(id), cur = qty[id] || 0;
+  const opts = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10];
+  sheet(`${s.name}`, `<p class="muted small" style="margin-top:0">How many ${esc(formWord(s.form, 2))}?</p>
+    <div class="qpick">${opts.map(o => `<button data-v="${o}" class="${o === cur ? 'on' : ''}">${o === 0.5 ? '½' : o === 1.5 ? '1½' : o}</button>`).join('')}</div>
+    <label class="f">Other amount</label><div class="row-btns"><input class="in" id="qv" inputmode="decimal" placeholder="e.g. 2.5" value="${cur || ''}"><button class="btn sm" id="qok" style="flex:none">Set</button></div>
+    ${cur ? '<button class="btn sec" id="q0" style="margin-top:12px">Clear</button>' : ''}`, {
+    onMount: sh => {
+      $('.qpick', sh).onclick = e => { const b = e.target.closest('[data-v]'); if (b) { setQty(id, +b.dataset.v); closeSheet(); } };
+      $('#qok').onclick = () => { const v = parseFloat($('#qv').value.replace(',', '.')); if (isFinite(v) && v >= 0) { setQty(id, v); closeSheet(); } };
+      if ($('#q0')) $('#q0').onclick = () => { setQty(id, 0); closeSheet(); };
+    },
+  });
+}
+function dock() {
+  if (tab !== 'log' || !active().length) { $('#dock').hidden = true; return; }
+  const d = $('#dock'); d.hidden = false;
+  const ids = Object.keys(qty), n = ids.reduce((a, k) => a + qty[k], 0);
+  const custom = logWhen != null;
+  d.innerHTML = `<button class="when ${custom ? 'custom' : ''}" id="d-when">${ic('clock')}${custom ? esc(fmtDay(logWhen) === 'Today' ? fmtTime(logWhen) : `${fmtDay(logWhen)} ${fmtTime(logWhen)}`) : 'Now'}</button>
+    <button class="btn" id="d-log" ${ids.length ? '' : 'disabled'}>${ids.length ? `Log ${plural(ids.length, 'supplement')}${n !== ids.length ? ` · ${fmtNum(n)}` : ''}` : 'Tap what you took'}</button>
+    ${ids.length ? `<button class="clr" id="d-clr" aria-label="Clear selection">${ic('x')}</button>` : ''}`;
+  $('#d-when').onclick = pickWhen;
+  $('#d-log').onclick = saveLog;
+  if ($('#d-clr')) $('#d-clr').onclick = () => { qty = {}; activeRoutine = null; renderLog(); };
+}
+function pickWhen() {
+  const now = new Date(), at = (dd, h, m = 0) => { const d = new Date(); d.setDate(d.getDate() + dd); d.setHours(h, m, 0, 0); return d.getTime(); };
+  const opts = [['Now', null], ['15 min ago', Date.now() - 15 * 6e4], ['30 min ago', Date.now() - 30 * 6e4], ['1 hour ago', Date.now() - 36e5], ['2 hours ago', Date.now() - 72e5]];
+  if (now.getHours() >= 11) opts.push(['This morning 8 AM', at(0, 8)]);
+  if (now.getHours() >= 15) opts.push(['Today 12 PM', at(0, 12)]);
+  opts.push(['Last night 9 PM', at(-1, 21)], ['Yesterday 8 AM', at(-1, 8)]);
+  const cur = logWhen ?? Date.now();
+  const local = ts => { const d = new Date(ts); return `${dayKey(ts)}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; };
+  sheet('When did you take them?', `<div class="qpick">${opts.map(([l, t], i) => `<button data-i="${i}" class="${(t == null && logWhen == null) ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>
+    <label class="f">Pick a date and time</label><input class="in" type="datetime-local" id="wt" value="${local(cur)}" max="${local(Date.now() + DAY)}">
+    <button class="btn" id="wok" style="margin-top:12px">Use this time</button>`, {
+    onMount: sh => {
+      $('.qpick', sh).onclick = e => { const b = e.target.closest('[data-i]'); if (!b) return; logWhen = opts[+b.dataset.i][1]; closeSheet(); dock(); };
+      $('#wok').onclick = () => { const t = new Date($('#wt').value).getTime(); if (isFinite(t)) logWhen = Math.abs(t - Date.now()) < 6e4 ? null : t; closeSheet(); dock(); };
+    },
+  });
+}
+async function saveLog() {
+  const items = Object.entries(qty).filter(([s, q]) => q > 0 && byId(s)).map(([s, q]) => ({ s, q }));
+  if (!items.length) return;
+  const ts = logWhen ?? Date.now();
+  const recent = items.map(it => { const l = S.logs.find(l => Math.abs(l.ts - ts) < 3600e3 && l.items.some(x => x.s === it.s)); return l ? { s: byId(it.s), l } : null; }).filter(Boolean);
+  if (recent.length) {
+    const r = recent[0];
+    const ok = await confirmBox('Already logged?', `${r.s.name}${recent.length > 1 ? ` and ${plural(recent.length - 1, 'other')}` : ''} logged at ${fmtTime(r.l.ts)}. Log again?`, 'Log again');
+    if (!ok) return;
+  }
+  const log = { id: C.uid(), ts, items };
+  S.logs.push(log);
+  for (const it of items) { const s = byId(it.s); if (s.stock !== '' && s.stock != null) s.stock = Math.max(0, +s.stock - it.q); }
+  save();
+  const prev = { qty, logWhen, activeRoutine };
+  qty = {}; logWhen = null; activeRoutine = null;
+  renderLog();
+  toast(`Logged ${plural(items.length, 'supplement')}${ts < Date.now() - 5 * 6e4 ? ' · ' + fmtDay(ts) + ' ' + fmtTime(ts) : ''}`, 'Undo', () => {
+    S.logs = S.logs.filter(l => l.id !== log.id);
+    for (const it of items) { const s = byId(it.s); if (s && s.stock !== '' && s.stock != null) s.stock = +s.stock + it.q; }
+    save(); ({ qty, logWhen, activeRoutine } = prev); render();
+  }, 5000);
+}
+
+/* routines */
+function applyRoutine(id) {
+  if (activeRoutine === id) { qty = {}; activeRoutine = null; renderLog(); return; }
+  const r = S.routines.find(x => x.id === id); if (!r) return;
+  qty = {};
+  for (const [k, n] of Object.entries(r.items)) if (byId(k) && !byId(k).archived) qty[k] = n;
+  activeRoutine = id;
+  renderLog();
+}
+async function saveRoutine() {
+  const hr = new Date().getHours();
+  const guess = hr < 11 ? 'Morning' : hr < 15 ? 'Midday' : hr < 19 ? 'Evening' : 'Bedtime';
+  const name = await promptBox('Name this routine', { value: guess, suggestions: ['Morning', 'Midday', 'Evening', 'Bedtime', 'With dinner'].filter(x => x !== guess) });
+  if (!name) return;
+  S.routines.push({ id: C.uid(), name, items: { ...qty } });
+  save(); activeRoutine = S.routines[S.routines.length - 1].id; renderLog();
+  toast(`“${name}” saved. Next time, one tap fills it in.`);
+}
+function routinesSheet() {
+  sheet('Routines', S.routines.length
+    ? `<p class="muted small" style="margin-top:0">A routine fills in your usual amounts with one tap. Press and hold a routine on the Today screen to edit it.</p><div class="menu">${S.routines.map(r => `<button data-r="${esc(r.id)}"><span class="ic">${ic('repeat')}</span><span><b>${esc(r.name)}</b><small>${esc(Object.entries(r.items).map(([k, n]) => `${byId(k)?.name || 'removed'} ×${fmtNum(n)}`).join(', '))}</small></span></button>`).join('')}</div>`
+    : `<div class="empty" style="padding:16px"><p>Pick what you usually take together (for example your morning supplements), then tap <b>Save as routine</b>. After that, one tap fills them all in.</p></div>`, {
+    onMount: sh => $$('[data-r]', sh).forEach(b => b.onclick = () => manageRoutine(b.dataset.r)),
+  });
+}
+function manageRoutine(id) {
+  const r = S.routines.find(x => x.id === id); if (!r) return;
+  const sel = Object.keys(qty).length;
+  sheet(r.name, `<div class="card">${Object.entries(r.items).map(([k, n]) => `<div class="kv"><span>${esc(byId(k)?.name || '(removed)')}</span><span class="bold">×${fmtNum(n)}</span></div>`).join('')}</div>
+    <button class="btn sec" id="r-up" ${sel ? '' : 'disabled'}>Replace with current selection</button>
+    <p class="tiny muted" style="margin:6px 4px 12px">${sel ? `Uses the ${plural(sel, 'supplement')} selected on the Today screen.` : 'Select amounts on the Today screen first to update this routine.'}</p>
+    <div class="row-btns"><button class="btn sec" id="r-ren">Rename</button><button class="btn danger" id="r-del">Delete</button></div>`, {
+    onMount: () => {
+      $('#r-up').onclick = () => { r.items = { ...qty }; save(); closeSheet(); renderLog(); toast('Routine updated'); };
+      $('#r-ren').onclick = async () => { const n = await promptBox('Rename routine', { value: r.name }); if (n) { r.name = n; save(); closeSheet(); render(); } };
+      $('#r-del').onclick = async () => { if (await confirmBox(`Delete “${r.name}”?`, 'Your past logs are not affected.', 'Delete', true)) { S.routines = S.routines.filter(x => x !== r); if (activeRoutine === id) activeRoutine = null; save(); closeSheet(); render(); } };
+    },
+  });
+}
+
+/* banners */
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const standalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+function installBanner() {
+  if (!isIOS || standalone() || S.settings.hideInstall) return '';
+  return `<div class="banner" id="bn-inst"><span class="bi" style="color:var(--acc)">${ic('share')}</span><div><b>Install first:</b> tap <b>Share</b> (on iOS 26 it’s under <b>•••</b>), then <b>Add to Home Screen</b>. Safari and the installed app keep separate data.</div><button class="x" data-x="hideInstall" aria-label="Dismiss">×</button></div>`;
+}
+function backupBanner() {
+  const last = S.settings.lastBackup || 0, snooze = S.settings.backupSnooze || 0;
+  if (S.demo || S.logs.length < 20 || Date.now() - last < 30 * DAY || Date.now() < snooze) return '';
+  return `<div class="banner warn" id="bn-bak"><span class="bi">${ic('save')}</span><div><b>${last ? `Last backup ${esc(fmtDay(last))}.` : 'No backup yet.'}</b> <button class="link" id="bk-now">Back up now</button></div><button class="x" data-x="backupSnooze" aria-label="Remind me later">×</button></div>`;
+}
+const banners = () => installBanner() || backupBanner();
+function bindBanner() {
+  $$('.banner [data-x]').forEach(b => b.onclick = () => { const k = b.dataset.x; S.settings[k] = k === 'backupSnooze' ? Date.now() + 14 * DAY : true; save(); b.closest('.banner').remove(); });
+  if ($('#bk-now')) $('#bk-now').onclick = exportBackup;
+}
+
+/* ================================================================ CHECK-IN */
+function openCheckin(existing) {
+  const c = existing ? { ...existing } : { ts: Date.now() };
+  const ms = C.metricsOf(S);
+  const local = ts => { const d = new Date(ts); return `${dayKey(ts)}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; };
+  sheet(existing ? 'Edit check-in' : 'How do you feel?', `
+    <p class="tiny muted" style="margin:0 0 4px">1 = poor, 5 = great${ms.some(m => m.low) ? `. For ${esc(ms.filter(m => m.low).map(m => m.l).join(', '))}: 1 = none, 5 = severe` : ''}. Skip any you like.</p>
+    ${ms.map(m => `<div class="srow"><span class="sl">${esc(m.l)}${m.low ? '<small>lower is better</small>' : ''}</span><div class="scale" data-k="${esc(m.k)}">${[1, 2, 3, 4, 5].map(n => `<button class="${c[m.k] === n ? 'on' : ''}" data-n="${n}" aria-label="${esc(m.l)} ${n}">${n}</button>`).join('')}</div></div>`).join('')}
+    <label class="f">Notes or symptoms</label><textarea class="in" id="cn" rows="2" placeholder="e.g. headache after lunch, slept 6 hours">${esc(c.note || '')}</textarea>
+    <label class="f">When</label><input class="in" type="datetime-local" id="ct" value="${local(c.ts)}">
+    <div style="display:flex;justify-content:space-between;margin-top:10px">${existing ? '<button class="link" id="cdel" style="color:var(--bad)">Delete check-in</button>' : '<span></span>'}<button class="link" id="cm">Change what you rate</button></div>`, {
+    foot: `<button class="btn" id="cs">${existing ? 'Save changes' : 'Save check-in'}</button>`,
+    onMount: sh => {
+      $$('.scale', sh).forEach(sc => sc.onclick = e => {
+        const b = e.target.closest('button'); if (!b) return;
+        const k = sc.dataset.k, n = +b.dataset.n;
+        c[k] = c[k] === n ? undefined : n;
+        $$('button', sc).forEach(x => x.classList.toggle('on', +x.dataset.n === c[k]));
+      });
+      $('#cs').onclick = () => {
+        c.note = $('#cn').value.trim() || undefined;
+        c.ts = new Date($('#ct').value).getTime() || Date.now();
+        if (!ms.some(m => c[m.k]) && !c.note) return toast('Pick at least one rating or write a note');
+        if (existing) Object.assign(existing, c); else S.checkins.push({ id: C.uid(), ...c });
+        save(); closeSheet(); render(); toast(existing ? 'Check-in updated' : 'Check-in saved ✓');
+      };
+      if ($('#cdel')) $('#cdel').onclick = async () => { if (await confirmBox('Delete this check-in?', '', 'Delete', true)) { S.checkins = S.checkins.filter(x => x !== existing); save(); closeSheet(); render(); } };
+      $('#cm').onclick = editMetrics;
+    },
+  });
+}
+function editMetrics() {
+  const ms = C.metricsOf(S);
+  sheet('What you rate', `<p class="muted small" style="margin-top:0">One per line. Add <b>*</b> after a name if lower is better (like pain). Old ratings stay saved.</p>
+    <textarea class="in" id="mt" rows="7">${esc(ms.map(m => m.l + (m.low ? ' *' : '')).join('\n'))}</textarea>
+    <p class="tiny muted">Ideas: Headache *, Anxiety *, Joint pain *, Focus, Bloating *, Skin, Libido.</p>`, {
+    foot: '<button class="btn" id="msave">Save</button>',
+    onMount: () => {
+      $('#msave').onclick = () => {
+        const lines = $('#mt').value.split('\n').map(x => x.trim()).filter(Boolean).slice(0, 12);
+        if (!lines.length) return toast('Add at least one');
+        const used = new Set();
+        S.settings.metrics = lines.map(l => {
+          const low = /\*\s*$/.test(l), label = l.replace(/\s*\*\s*$/, '').trim();
+          const old = ms.find(m => m.l.toLowerCase() === label.toLowerCase());
+          let k = old ? old.k : label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'm';
+          while (used.has(k)) k += '_';
+          used.add(k);
+          return { k, l: label, ...(low ? { low: true } : {}) };
+        });
+        save(); closeSheet(); toast('Saved'); openCheckin();
+      };
+    },
+  });
+}
+
+/* ================================================================ STATS */
+const RANGES = [[7, '7D'], [30, '30D'], [90, '90D'], [365, '1Y'], [0, 'All']];
+function renderStats() {
+  const st = C.computeStats(S, { days: statDays });
+  header('Stats', S.logs.length ? `${C.fmtDate(st.from, { year: false })} – ${C.fmtDate(st.to, { year: false })} · ${plural(st.N, 'day')}` : '', `<button class="pill acc" id="b-share">${ic('share')}Share</button>`);
+  $('#b-share').onclick = () => openShare();
+  const v = $('#view');
+  if (!S.logs.length) { v.innerHTML = `<div class="empty"><div class="art">${ic('stats')}</div><h2>No data yet</h2><p>Log your supplements for a few days and your daily averages show up here.</p></div>`; return; }
+  const ins = C.insights(S, st);
+  const ul = ins.filter(x => x.kind === 'ul'), ov = ins.filter(x => x.kind === 'overlap');
+  const avgUnits = st.unitsPerDay.reduce((a, b) => a + b, 0) / st.N;
+  const ings = st.ings;
+  v.innerHTML = `
+    <div class="seg" role="tablist">${RANGES.map(([d, l]) => `<button data-r="${d}" class="${d === statDays ? 'on' : ''}" role="tab" aria-selected="${d === statDays}">${l}</button>`).join('')}</div>
+    <div class="kpis">
+      <div class="kpi"><b>${st.daysLogged}<span style="display:inline;font-size:13px;color:var(--muted)">/${st.N}</span></b><span>days logged</span></div>
+      <div class="kpi"><b>${Math.round(st.daysLogged / st.N * 100)}%</b><span>consistency</span></div>
+      <div class="kpi"><b>${fmtNum(avgUnits, 1)}</b><span>units a day</span></div>
+      <div class="kpi"><b>${st.streak}</b><span>day streak</span></div>
+    </div>
+    ${ul.length ? `<div class="notice"><b>Above the adult upper limit</b><ul>${ul.map(x => `<li>${esc(x.text)}</li>`).join('')}</ul><div class="tiny" style="margin-top:6px">From supplements alone (food not counted). Worth reviewing with your provider.</div></div>` : ''}
+    <div class="card"><h3><span>Ingredients · average per day</span><span class="tiny">% Daily Value</span></h3>
+      ${ings.map(i => {
+        const pct = i.dvPct;
+        return `<div class="ing" data-k="${esc(i.k)}"><div class="n">${esc(i.key)}${i.overUL ? '<span class="flag">UL</span>' : ''}</div><div class="v">${esc(C.fmtAmount(i.avg, i.unit))}</div>
+          ${pct != null ? `<div class="bar"><i class="${i.overUL ? 'over' : ''}" style="width:${Math.max(2, Math.min(100, pct))}%"></i></div><div class="p">${fmtNum(pct, 0)}%</div>` : `<div class="p">–</div><div class="nb">${i.daysTaken} of ${st.N} days · no Daily Value</div>`}</div>`;
+      }).join('') || '<p class="muted small">Your supplements have no ingredient amounts yet. Add them in the Supps tab.</p>'}
+      <p class="tiny muted" style="margin:8px 0 0">Average over all ${plural(st.N, 'day')}. Bar fills at 100% of the Daily Value. Tap an ingredient for details.</p>
+    </div>
+    ${ov.length ? `<div class="card"><h3>From more than one product</h3>${ov.map(x => `<div class="small" style="padding:3px 0">${esc(x.text)}</div>`).join('')}</div>` : ''}
+    <div class="card"><h3><span>By supplement</span><span class="tiny">days taken</span></h3>
+      ${st.supps.map(su => { const s = byId(su.sid); if (!s) return ''; return `<div class="adh"><span><b style="font-weight:620">${esc(s.name)}</b></span><span class="r">${su.daysTaken}/${st.N} · ${fmtNum(su.avgOnDays, 1)} ${esc(formWord(s.form, su.avgOnDays))}${su.typicalMin != null ? ` · ~${C.fmtClock(Math.round(su.typicalMin / 30) * 30)}` : ''}</span><div class="bar"><i style="width:${Math.round(su.adherence * 100)}%"></i></div></div>`; }).join('')}
+    </div>
+    <div class="card"><h3>Units taken per day</h3>${barChart(st.unitsPerDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'] })}</div>
+    ${feelCard(st)}`;
+  $$('[data-r]', v).forEach(b => b.onclick = () => { statDays = +b.dataset.r; renderStats(); });
+  $$('.ing[data-k]', v).forEach(r => r.onclick = () => ingDetail(st, st.ings.find(i => i.k === r.dataset.k)));
+  if ($('#b-cmp')) $('#b-cmp').onclick = () => compareSheet(st);
+  if ($('#b-feel2')) $('#b-feel2').onclick = () => openCheckin();
+}
+function feelCard(st) {
+  const ms = C.metricsOf(S);
+  if (!st.checks.length) return `<div class="card"><h3>How you feel</h3><p class="small muted" style="margin:0 0 10px">Rate energy, mood, sleep and more with <b>Feel</b> on the Today screen. Over time you can see how you felt alongside what you took.</p><button class="btn sec sm" id="b-feel2">${ic('smile')}Add a check-in</button></div>`;
+  const rows = ms.map(m => {
+    const d = C.dailyMetric(st.checks, st.days, m.k), xs = d.filter(x => x != null);
+    if (!xs.length) return '';
+    return `<div class="ck"><span>${esc(m.l)}</span>${sparkline(d)}<b>${fmtNum(xs.reduce((a, b) => a + b, 0) / xs.length, 1)}</b></div>`;
+  }).join('');
+  return `<div class="card"><h3><span>How you feel</span><span class="tiny">average of 1–5 · ${plural(st.checks.length, 'check-in')}</span></h3>${rows}
+    <button class="btn sec sm" id="b-cmp" style="margin-top:8px">Compare with what you took</button></div>`;
+}
+function ingDetail(st, i) {
+  const r = NUTRIENTS[i.key], base = r && i.fam === 'mass' ? (u => u * (C.inUnit(1, r.unit) ? 1 / C.inUnit(1, r.unit) : 1)) : null;
+  const dvBase = r && r.dv && i.fam === 'mass' ? r.dv / C.inUnit(1, r.unit) : null;
+  const ulBase = r && r.ul && i.fam === 'mass' ? r.ul / C.inUnit(1, r.unit) : null;
+  const names = [...new Set(st.logs.flatMap(l => l.items.map(it => byId(it.s)).filter(Boolean)).flatMap(s => C.ingList(s).filter(x => C.canonKey(x.name, x.unit) === i.key).map(x => x.name)))];
+  void base;
+  sheet(i.key, `
+    <div class="kpis" style="grid-template-columns:repeat(3,minmax(0,1fr))">
+      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.avg, i.unit))}</b><span>average a day</span></div>
+      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.avgTaken, i.unit))}</b><span>on days taken (${i.daysTaken})</span></div>
+      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.max, i.unit))}</b><span>highest day${i.maxDay ? ` (${esc(C.fmtDate(C.parseDayKey(i.maxDay), { year: false }))})` : ''}</span></div>
+    </div>
+    <div class="card"><h3><span>Per day</span><span class="tiny">${dvBase ? '- - Daily Value' : ''}${ulBase ? ' · orange = upper limit' : ''}</span></h3>${barChart(i.perDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'], ref: dvBase, ul: ulBase, warnAbove: ulBase })}</div>
+    <div class="card"><h3>Reference for adults</h3>
+      ${r ? `<div class="kv"><span>Daily Value (DV)</span><span>${r.dv ? `${fmtNum(r.dv)} ${esc(r.unit)}${i.dvPct != null ? ` · you average ${fmtNum(i.dvPct, 0)}%` : ''}` : 'none'}</span></div>
+      <div class="kv"><span>Upper limit (UL)</span><span>${r.ul ? `${fmtNum(r.ul)} ${esc(r.unit)}${i.ulPct != null ? ` · highest day ${fmtNum(i.ulPct, 0)}%` : ''}` : 'none set'}</span></div>
+      ${i.overUL ? `<div class="kv"><span>Days above UL</span><span style="color:var(--warn);font-weight:700">${i.ulDays} of ${st.N}</span></div>` : ''}
+      ${r.ulNote ? `<p class="tiny muted" style="margin:8px 0 0">${esc(r.ulNote)}</p>` : ''}` : '<p class="small muted" style="margin:0">No official daily value or upper limit for this ingredient.</p>'}
+      <p class="tiny muted" style="margin:8px 0 0">${esc(C.REF_SOURCE)} Counts supplements only, not food.</p></div>
+    <div class="card"><h3>Where it comes from</h3>${i.sources.map(x => `<div class="src"><span>${esc(byId(x.sid)?.name || '(removed)')}</span><span class="muted">${fmtNum(x.pct, 0)}%</span><div class="bar"><i style="width:${x.pct}%"></i></div></div>`).join('')}
+      ${names.length ? `<p class="tiny muted" style="margin:8px 0 0">On labels as: ${esc(names.join('; '))}</p>` : ''}</div>`);
+}
+function compareSheet(st) {
+  const rows = C.compareMetrics(S, st);
+  const fmtRow = r => `<div class="kv"><span><b>${esc(r.name)}</b><br><span class="small muted">${esc(r.metric.l)} · ${r.type === 'with' ? 'days taken vs. not' : `3 weeks after vs. before starting (${esc(C.fmtDate(r.since, { year: false }))})`}</span></span>
+    <span style="white-space:nowrap"><b style="color:${r.d > 0.05 ? 'var(--good)' : r.d < -0.05 ? 'var(--warn)' : 'inherit'}">${fmtNum(r.a, 1)}</b> vs ${fmtNum(r.b, 1)}<br><span class="tiny muted">${r.na} vs ${r.nb} ratings</span></span></div>`;
+  sheet('Compare', `<p class="small muted" style="margin-top:0">Average rating on days you took each supplement vs. days you didn't, and before vs. after you started one. Needs at least 3 ratings on each side. This shows patterns, not cause and effect: sleep, stress, food and other changes matter too.</p>
+    <div class="card">${rows.slice(0, 30).map(fmtRow).join('') || '<p class="small muted" style="margin:0">Not enough check-ins yet. Keep rating how you feel and check back in a week or two.</p>'}</div>`);
+}
+
+/* ================================================================ HISTORY */
+function renderHistory() {
+  const now = new Date();
+  if (!calMonth) calMonth = { y: now.getFullYear(), m: now.getMonth() };
+  if (!selDay) selDay = dayKey(Date.now());
+  header('History', `${plural(S.logs.length, 'log')} · ${plural(S.checkins.length, 'check-in')}`, `<button class="pill" id="b-share2">${ic('share')}Export</button>`);
+  $('#b-share2').onclick = () => openShare();
+  const v = $('#view');
+  const units = {}, feel = {};
+  for (const l of S.logs) { const k = dayKey(l.ts); units[k] = (units[k] || 0) + C.logUnits(l); }
+  for (const c of S.checkins) feel[dayKey(c.ts)] = true;
+  const vals = Object.values(units).sort((a, b) => a - b), med = vals.length ? vals[Math.floor(vals.length / 2)] : 1;
+  const first = new Date(calMonth.y, calMonth.m, 1), startDow = first.getDay(), dim = new Date(calMonth.y, calMonth.m + 1, 0).getDate();
+  const todayK = dayKey(Date.now());
+  let cells = ['S', 'M', 'T', 'W', 'T', 'F', 'S'].map(d => `<div class="dn">${d}</div>`).join('');
+  for (let i = 0; i < startDow; i++) cells += '<button class="out" tabindex="-1" aria-hidden="true"></button>';
+  for (let d = 1; d <= dim; d++) {
+    const k = `${calMonth.y}-${C.pad(calMonth.m + 1)}-${C.pad(d)}`, u = units[k] || 0;
+    const lvl = u ? (u >= med ? 'l2' : 'l1') : '';
+    cells += `<button data-day="${k}" class="${k === todayK ? 'today' : ''} ${k === selDay ? 'selday' : ''} ${k > todayK ? 'future' : ''}" aria-label="${k}${u ? `, ${u} units` : ''}">${d}<span class="ds"><span class="d ${lvl}"></span>${feel[k] ? '<span class="c"></span>' : ''}</span></button>`;
+  }
+  const mName = first.toLocaleDateString([], { month: 'long', year: 'numeric' });
+  const dayTs = C.parseDayKey(selDay);
+  const ev = [...S.logs.filter(l => dayKey(l.ts) === selDay).map(l => ({ t: 'l', ts: l.ts, l })), ...S.checkins.filter(c => dayKey(c.ts) === selDay).map(c => ({ t: 'c', ts: c.ts, c }))].sort((a, b) => a.ts - b.ts);
+  const dayLogs = ev.filter(e => e.t === 'l').map(e => e.l);
+  const ms = C.metricsOf(S);
+  v.innerHTML = `
+    <div class="card" style="padding:10px 10px 8px"><div class="cal-h"><button class="ibtn" id="cm-p" aria-label="Previous month" style="box-shadow:none;background:var(--fill)">${ic('left')}</button><b>${esc(mName)}</b><button class="ibtn" id="cm-n" aria-label="Next month" style="box-shadow:none;background:var(--fill)">${ic('right')}</button></div>
+      <div class="cal" id="cal">${cells}</div><div class="cal-k"><span><i class="kd"></i>supplements logged</span><span><i class="kc"></i>check-in</span></div></div>
+    <div class="sec-h"><span style="color:var(--ink);font-size:17px">${esc(fmtDay(dayTs) === 'Today' || fmtDay(dayTs) === 'Yesterday' ? fmtDay(dayTs) + ', ' + C.fmtDate(dayTs, { year: false }) : longDate(dayTs))}</span>
+      <span>${dayLogs.length ? plural(dayLogs.reduce((a, l) => a + C.logUnits(l), 0), 'unit') : ''}</span></div>
+    ${ev.length ? `<div class="list">${ev.map(e => e.t === 'l'
+      ? `<div class="entry" data-log="${esc(e.l.id)}"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div></div>`
+      : `<div class="entry" data-ck="${esc(e.c.id)}"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${ms.filter(m => e.c[m.k]).map(m => `<span class="tag feel">${esc(m.l)} ${e.c[m.k]}</span>`).join('')}${e.c.note ? `<div class="small muted" style="margin-top:2px">${esc(e.c.note)}</div>` : ''}</div></div>`).join('')}</div>`
+      : `<div class="card small muted" style="text-align:center">Nothing logged ${selDay === todayK ? 'today yet' : 'this day'}.</div>`}
+    <div class="row-btns" style="margin-top:10px">${selDay <= todayK ? `<button class="btn sec sm" id="h-add">${ic('plus')}Log for this day</button>` : ''}<button class="btn sec sm" id="h-feel">${ic('smile')}Check-in</button></div>
+    ${dayLogs.length ? `<details class="more" style="margin-top:10px"><summary>Ingredient totals for this day</summary><div class="card" id="h-tot"></div></details>` : ''}`;
+  $('#cm-p').onclick = () => { calMonth = calMonth.m ? { y: calMonth.y, m: calMonth.m - 1 } : { y: calMonth.y - 1, m: 11 }; renderHistory(); };
+  $('#cm-n').onclick = () => { calMonth = calMonth.m < 11 ? { y: calMonth.y, m: calMonth.m + 1 } : { y: calMonth.y + 1, m: 0 }; renderHistory(); };
+  $('#cal').onclick = e => { const b = e.target.closest('[data-day]'); if (b) { selDay = b.dataset.day; renderHistory(); } };
+  $$('[data-log]', v).forEach(r => r.onclick = () => editLog(S.logs.find(l => l.id === r.dataset.log)));
+  $$('[data-ck]', v).forEach(r => r.onclick = () => openCheckin(S.checkins.find(c => c.id === r.dataset.ck)));
+  if ($('#h-add')) $('#h-add').onclick = () => {
+    if (selDay !== todayK) { const d = new Date(dayTs), n = new Date(); d.setHours(n.getHours(), n.getMinutes(), 0, 0); logWhen = d.getTime(); }
+    go('log'); if (logWhen) toast(`Logging for ${fmtDay(logWhen)}. Change the time with the clock button.`);
+  };
+  $('#h-feel').onclick = () => { const d = new Date(dayTs), n = new Date(); d.setHours(n.getHours(), n.getMinutes(), 0, 0); openCheckin(null); if (selDay !== todayK) { const ct = $('#ct'); if (ct) ct.value = `${selDay}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; } };
+  const det = $('details.more', v);
+  if (det) det.ontoggle = () => {
+    if (!det.open) return;
+    const st = C.computeStats({ ...S, logs: dayLogs }, { days: 1, now: dayTs + DAY / 2 });
+    $('#h-tot').innerHTML = st.ings.map(i => `<div class="kv"><span>${esc(i.key)}${i.overUL ? '<span class="flag">UL</span>' : ''}</span><span><b>${esc(C.fmtAmount(i.total, i.unit))}</b>${i.dvPct != null ? ` <span class="muted small">${fmtNum(i.dvPct, 0)}%</span>` : ''}</span></div>`).join('') || '<span class="muted small">No ingredient data.</span>';
+  };
+}
+function editLog(l) {
+  if (!l) return;
+  const q = Object.fromEntries(l.items.map(i => [i.s, i.q]));
+  const local = ts => { const d = new Date(ts); return `${dayKey(ts)}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; };
+  const draw = () => Object.keys(q).map(id => { const s = byId(id); const n = q[id] || 0;
+    return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(id)}">${s ? avatar(s) : '<div class="av">?</div>'}<div class="main"><div class="nm">${esc(s?.name || '(removed)')}</div></div><div class="step"><button class="minus" data-d="-1" aria-label="less">−</button><span class="q">${fmtNum(n)}</span><button class="plus" data-d="1" aria-label="more">+</button></div></div>`; }).join('');
+  const others = () => active().filter(s => !(s.id in q));
+  sheet('Edit entry', `<label class="f">When</label><input class="in" type="datetime-local" id="et" value="${local(l.ts)}">
+    <label class="f">What you took</label><div class="list" id="el">${draw()}</div>
+    ${others().length ? `<select class="in" id="eadd" style="margin-top:8px"><option value="">＋ Add another supplement…</option>${others().map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select>` : ''}
+    <label class="f">Note</label><input class="in" id="en" value="${esc(l.note || '')}" placeholder="optional, e.g. with breakfast">
+    <button class="link" id="ed" style="color:var(--bad);margin-top:14px">Delete this entry</button>`, {
+    foot: '<button class="btn" id="es">Save changes</button>',
+    onMount: () => {
+      $('#el').onclick = e => { const b = e.target.closest('[data-d]'); if (!b) return; const row = b.closest('.row'), id = row.dataset.id; q[id] = Math.max(0, (q[id] || 0) + +b.dataset.d); row.classList.toggle('sel', !!q[id]); $('.q', row).textContent = fmtNum(q[id]); };
+      if ($('#eadd')) $('#eadd').onchange = e => { const id = e.target.value; if (!id) return; q[id] = 1; $('#el').innerHTML = draw(); e.target.querySelector(`option[value="${CSS.escape(id)}"]`).remove(); e.target.value = ''; };
+      $('#es').onclick = () => {
+        const items = Object.entries(q).filter(([, n]) => n > 0).map(([s, n]) => ({ s, q: n }));
+        if (!items.length) return toast('Nothing selected. Use “Delete this entry” instead.');
+        l.items = items; l.ts = new Date($('#et').value).getTime() || l.ts; l.note = $('#en').value.trim() || undefined;
+        save(); closeSheet(); render(); toast('Entry updated');
+      };
+      $('#ed').onclick = async () => { if (await confirmBox('Delete this entry?', 'This can’t be undone.', 'Delete', true)) { S.logs = S.logs.filter(x => x !== l); save(); closeSheet(); render(); toast('Entry deleted'); } };
+    },
+  });
+}
+
+/* ================================================================ SUPPS */
+function renderSupps() {
+  header('Supplements', S.supps.length ? `${active().length} active${S.supps.length > active().length ? ` · ${S.supps.length - active().length} archived` : ''}` : '', `<button class="pill acc" id="b-add">${ic('plus')}Add</button>`);
+  $('#b-add').onclick = () => openAdd();
+  const v = $('#view');
+  if (!S.supps.length) {
+    v.innerHTML = `<div class="empty"><div class="art">${ic('camera')}</div><h2>Add your first supplement</h2><p>Photograph the Supplement Facts panel and the ingredients fill in automatically. You check them before saving.</p><button class="btn" id="e-add2" style="max-width:320px;margin:0 auto">${ic('camera')}Add a supplement</button></div>`;
+    $('#e-add2').onclick = () => openAdd();
+    return;
+  }
+  const row = s => {
+    const dl = daysLeft(s), n = C.ingList(s).length;
+    return `<div class="row" data-id="${esc(s.id)}" style="cursor:pointer">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${esc([s.brand, n ? plural(n, 'ingredient') : 'no ingredients yet', `${fmtNum(s.servingSize)} ${formWord(s.form, s.servingSize)}/serving`].filter(Boolean).join(' · '))}</div></div>
+      <div class="small muted" style="text-align:right;flex:none;padding-right:6px">${s.stock !== '' && s.stock != null ? `${fmtNum(+s.stock)} left${dl != null ? `<br><span class="${dl <= 7 ? 'bold' : ''}" style="${dl <= 7 ? 'color:var(--warn)' : ''}">~${dl} days</span>` : ''}` : ''}</div></div>`;
+  };
+  const act = active().sort((a, b) => a.name.localeCompare(b.name)), arch = S.supps.filter(s => s.archived).sort((a, b) => a.name.localeCompare(b.name));
+  v.innerHTML = backupBanner() + `<div class="list" id="sl">${act.map(row).join('')}</div>
+    ${arch.length ? `<details class="more" style="margin-top:12px"><summary>Archived (${arch.length})</summary><div class="list" id="sl2">${arch.map(row).join('')}</div></details>` : ''}
+    <div class="menu" style="margin-top:14px"><button id="s-rt"><span class="ic">${ic('repeat')}</span><span><b>Routines</b><small>${S.routines.length ? esc(S.routines.map(r => r.name).join(', ')) : 'Fill in your usual stack with one tap'}</small></span></button>
+    <button id="s-share"><span class="ic">${ic('share')}</span><span><b>Share, export &amp; backup</b><small>PDF for your provider, spreadsheets, backup</small></span></button></div>`;
+  bindBanner();
+  $$('.row[data-id]', v).forEach(r => r.onclick = () => editSupp(byId(r.dataset.id)));
+  $('#s-rt').onclick = routinesSheet;
+  $('#s-share').onclick = () => openShare();
+}
+function openAdd() {
+  import('./ocr.js').then(m => m.prewarm()).catch(() => {});
+  sheet('Add supplement', `
+    <div class="scan">
+      <button class="tile main" id="a-cam"><span class="ic">${ic('camera')}</span><b>Scan label</b><span>Take a photo of the Supplement Facts</span></button>
+      <button class="tile" id="a-lib"><span class="ic">${ic('image')}</span><b>Choose photo</b><span>A label photo you already took</span></button>
+      <button class="tile" id="a-paste"><span class="ic">${ic('paste')}</span><b>Paste text</b><span>Most accurate: use iPhone Live Text</span></button>
+      <button class="tile" id="a-man"><span class="ic">${ic('edit')}</span><b>Type it in</b><span>Enter the label by hand</span></button>
+    </div>
+    <div class="card small" style="margin:0"><b>For the best photo</b><div class="muted" style="margin-top:4px">Fill the frame with the Supplement Facts panel, hold the phone straight on, and avoid glare. Text is read on your phone; nothing is uploaded.</div></div>`, {
+    onMount: () => {
+      $('#a-cam').onclick = () => pickPhoto('#f-cam');
+      $('#a-lib').onclick = () => pickPhoto('#f-lib');
+      $('#a-paste').onclick = pasteSheet;
+      $('#a-man').onclick = () => editSupp(null, {});
+    },
+  });
+}
+function pickPhoto(sel, onFile) {
+  const inp = $(sel); inp.value = '';
+  inp.onchange = () => { const f = inp.files && inp.files[0]; if (f) (onFile || scanFile)(f); };
+  inp.click();
+}
+async function scanFile(file) {
+  let cancelled = false, photoBlob = null;
+  const url = URL.createObjectURL(file);
+  sheet('Reading label…', `<img class="photo" src="${url}" alt="Label photo"><div class="progress"><i id="pg"></i></div><p class="small muted" id="ps" style="margin:0 0 14px">Preparing photo…</p>
+    <button class="btn sec" id="skip">Type it in instead</button>`, { onClose: () => { cancelled = true; } });
+  $('#skip').onclick = () => { cancelled = true; editSupp(null, { photoBlob }); };
+  try {
+    const ocr = await import('./ocr.js');
+    const r = await ocr.readLabel(file, (p, msg) => { if (cancelled) return; const pg = $('#pg'), ps = $('#ps'); if (pg) pg.style.width = Math.round(p * 100) + '%'; if (ps && msg) ps.textContent = msg; });
+    if (cancelled) return;
+    photoBlob = r.photo;
+    const n = r.ingredients.length, flagged = r.ingredients.filter(i => i.check).length;
+    editSupp(null, { ...r, photoBlob: r.photo, rawText: r.text, scanned: true });
+    toast(n ? `Found ${plural(n, 'ingredient')}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.` : 'Couldn’t read the ingredients. Try Paste text (Live Text) or type them in.', null, null, 6000);
+  } catch (e) {
+    console.error(e);
+    if (cancelled) return;
+    editSupp(null, { photoBlob });
+    toast(navigator.onLine === false ? 'The text reader needs internet the first time. Type the label in for now.' : 'Couldn’t read that photo. Type it in, or try Paste text.', null, null, 6000);
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 30000); }
+}
+function pasteSheet() {
+  sheet('Paste label text', `
+    <div class="card small" style="margin-bottom:10px"><b>Use iPhone Live Text (very accurate)</b>
+      <ol class="muted" style="margin:6px 0 0;padding-left:18px;line-height:1.45"><li>Open the <b>Camera</b> and point it at the Supplement Facts.</li><li>Tap the <b>text icon</b> that appears (bottom right), then <b>Copy All</b>.</li><li>Come back and tap <b>Paste</b> below.</li></ol>
+      <div class="muted" style="margin-top:6px">Or press and hold the box below and choose <b>Scan Text</b> to read the label straight into it.</div></div>
+    <textarea class="in" id="pt" rows="8" placeholder="Supplement Facts&#10;Serving Size 2 Capsules&#10;Vitamin D3 (as cholecalciferol) 50 mcg 250%&#10;…"></textarea>`, {
+    foot: `<div class="row-btns"><button class="btn sec" id="pp">${ic('paste')}Paste</button><button class="btn" id="pr">Read text</button></div>`,
+    onMount: () => {
+      $('#pp').onclick = async () => { try { const t = await navigator.clipboard.readText(); if (t) $('#pt').value = t; else toast('Clipboard is empty'); } catch (e) { $('#pt').focus(); toast('Tap the box and choose Paste'); } };
+      $('#pr').onclick = () => { const t = $('#pt').value; if (!t.trim()) return toast('Paste or type the label text first'); const r = C.parseLabel(t); editSupp(null, { ...r, rawText: t, scanned: true }); toast(r.ingredients.length ? `Found ${plural(r.ingredients.length, 'ingredient')}. Check them, then save.` : 'No ingredients found. Check the text or type them in.', null, null, 5000); };
+    },
+  });
+}
+const FORM_LIST = Object.keys(C.FORMS);
+const NUTRIENT_NAMES = [...Object.keys(NUTRIENTS).filter(k => !NUTRIENTS[k].macro), 'Omega-3 (total)', 'EPA', 'DHA', 'Fish oil', 'CoQ10', 'Melatonin', 'L-Theanine', 'Ashwagandha', 'Turmeric', 'Curcumin', 'Creatine', 'Collagen', 'Probiotics', 'Lutein', 'Glycine', 'NAC', 'Alpha-lipoic acid', 'Quercetin', 'Elderberry', 'Berberine', 'Inositol'];
+function editSupp(s, draft = {}) {
+  const isNew = !s;
+  const d = s ? JSON.parse(JSON.stringify({ name: s.name, brand: s.brand || '', form: s.form, servingSize: s.servingSize, ingredients: s.ingredients, stock: s.stock ?? '', notes: s.notes || '' }))
+    : { name: draft.name || '', brand: '', form: draft.form || 'capsule', servingSize: draft.servingSize || 1, ingredients: (draft.ingredients || []).map(i => ({ ...i })), stock: draft.stock ?? '', notes: '' };
+  if (!d.ingredients.length) d.ingredients.push({ name: '', amount: '', unit: 'mg' });
+  let photoBlob = draft.photoBlob || null, photoUrl = photoBlob ? URL.createObjectURL(photoBlob) : null;
+  const rawText = draft.rawText || '';
+  const ingRow = (i, idx) => {
+    const u = C.normUnit(i.unit), units = [...new Set([...C.UNIT_CHOICES, u])];
+    const key = i.name ? C.canonKey(i.name, i.unit) : '';
+    const known = key && NUTRIENTS[key] && !NUTRIENTS[key].macro;
+    return `<div class="irw" data-i="${idx}"><div class="ir ${i.check ? 'chk' : ''}"><input data-f="name" value="${esc(i.name)}" placeholder="Ingredient" list="nutrients" autocomplete="off" aria-label="Ingredient name"><input data-f="amount" inputmode="decimal" value="${esc(i.amount)}" placeholder="0" aria-label="Amount"><select data-f="unit" aria-label="Unit">${units.map(x => `<option ${x === u ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select><button class="x" data-del aria-label="Remove">×</button></div>
+      ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
+      ${i.detail ? `<div class="idet">${esc(i.detail.length > 120 ? i.detail.slice(0, 117) + '…' : i.detail)}</div>` : ''}</div>`;
+  };
+  const photoHtml = () => photoUrl ? `<img class="ph-thumb" id="s-ph" src="${photoUrl}" alt="Label photo" style="cursor:zoom-in">` : '';
+  const title = isNew ? (draft.scanned ? 'Check & save' : 'New supplement') : 'Edit supplement';
+  sheet(title, `
+    <div style="display:flex;gap:12px;align-items:flex-start">${photoHtml()}<div style="flex:1">
+      <input class="in" id="s-name" value="${esc(d.name)}" placeholder="Name, e.g. Vitamin D3 + K2" aria-label="Name" autocomplete="off" style="font-weight:650">
+      <input class="in" id="s-brand" value="${esc(d.brand)}" placeholder="Brand (optional)" aria-label="Brand" autocomplete="off" style="margin-top:6px"></div></div>
+    <div class="grid3" style="margin-top:4px">
+      <div><label class="f">Form</label><select class="in" id="s-form">${FORM_LIST.map(f => `<option value="${f}" ${f === d.form ? 'selected' : ''}>${esc(formWord(f, 1))}</option>`).join('')}</select></div>
+      <div><label class="f">Serving size</label><input class="in" id="s-ss" inputmode="decimal" value="${esc(d.servingSize)}" aria-label="Units per serving"></div>
+      <div><label class="f">In bottle</label><input class="in" id="s-stock" inputmode="numeric" value="${esc(d.stock)}" placeholder="optional" aria-label="Count in bottle"></div></div>
+    <label class="f" style="display:flex;justify-content:space-between"><span>Ingredients per serving</span><span style="font-weight:500">as printed on the label</span></label>
+    <div class="ingt" id="s-ing">${d.ingredients.map(ingRow).join('')}</div>
+    <button class="btn sec sm" id="s-addi" style="margin-top:8px">${ic('plus')}Ingredient</button>
+    <label class="f">Notes</label><input class="in" id="s-notes" value="${esc(d.notes)}" placeholder="e.g. take with food" autocomplete="off">
+    <p class="tiny muted" style="margin:10px 2px 0" id="s-explain"></p>
+    ${rawText ? `<details class="more"><summary>Text read from the label</summary><textarea class="in" id="s-raw" rows="7" style="font-size:13px;margin-top:4px">${esc(rawText)}</textarea><button class="btn sec sm" id="s-reparse" style="margin-top:6px">Read this text again</button></details>` : ''}
+    ${!isNew ? `<div class="row-btns" style="margin-top:14px"><button class="btn sec sm" id="s-photo">${ic('camera')}${photoUrl || s.hasPhoto ? 'New photo' : 'Add photo'}</button><button class="btn sec sm" id="s-arch">${s.archived ? 'Unarchive' : 'Archive'}</button><button class="btn danger sm" id="s-del">Delete</button></div>` : ''}
+    <datalist id="nutrients">${NUTRIENT_NAMES.map(n => `<option value="${esc(n)}">`).join('')}</datalist>`, {
+    foot: `<button class="btn" id="s-save">${isNew ? 'Save supplement' : 'Save changes'}</button>`,
+    onClose: () => { if (photoUrl) setTimeout(() => URL.revokeObjectURL(photoUrl), 1000); },
+    onMount: sh => {
+      const tb = $('#s-ing');
+      const sync = () => { d.ingredients = $$('.irw', tb).map(r => { const i = d.ingredients[+r.dataset.i] || {}; const name = $('[data-f=name]', r).value.trim(), amount = $('[data-f=amount]', r).value.trim().replace(',', '.'), unit = $('[data-f=unit]', r).value; const changed = name !== i.name || String(amount) !== String(i.amount) || unit !== C.normUnit(i.unit); return changed ? { name, amount, unit, detail: i.detail } : i; }); };
+      const redraw = () => { tb.innerHTML = d.ingredients.map(ingRow).join(''); explain(); };
+      const explain = () => { const f = $('#s-form').value, ss = parseFloat($('#s-ss').value) || 1; $('#s-explain').textContent = `Logging counts single ${formWord(f, 2)}. ${ss !== 1 ? `One ${formWord(f, 1)} = 1/${fmtNum(ss)} of the amounts above.` : 'One ' + formWord(f, 1) + ' = the amounts above.'}`; };
+      explain();
+      $('#s-form').onchange = explain; $('#s-ss').oninput = explain;
+      tb.addEventListener('click', e => {
+        const del = e.target.closest('[data-del]'), fix = e.target.closest('[data-fix]'), undo = e.target.closest('[data-undo]');
+        if (del) { sync(); d.ingredients.splice(+del.closest('.irw').dataset.i, 1); if (!d.ingredients.length) d.ingredients.push({ name: '', amount: '', unit: 'mg' }); redraw(); }
+        if (fix) { sync(); const i = d.ingredients[+fix.dataset.fix]; i.amount = i.fix; delete i.fix; delete i.check; redraw(); }
+        if (undo) { sync(); const i = d.ingredients[+undo.dataset.undo]; i.amount = i.orig; delete i.orig; delete i.check; redraw(); }
+      });
+      tb.addEventListener('change', e => { if (e.target.matches('[data-f=name]')) { sync(); const idx = +e.target.closest('.irw').dataset.i; const keep = document.activeElement; redraw(); void keep; const next = $$('.irw', tb)[idx]; if (next) $('[data-f=amount]', next).focus(); } });
+      $('#s-addi').onclick = () => { sync(); d.ingredients.push({ name: '', amount: '', unit: 'mg' }); redraw(); $$('.irw:last-child [data-f=name]', tb)[0].focus(); };
+      if ($('#s-reparse')) $('#s-reparse').onclick = () => { const r = C.parseLabel($('#s-raw').value); if (!r.ingredients.length) return toast('No ingredients found in that text'); d.ingredients = r.ingredients; redraw(); $('#s-ss').value = r.servingSize; if (r.form) $('#s-form').value = r.form; if (!$('#s-name').value.trim()) $('#s-name').value = r.name; toast(`Read ${plural(r.ingredients.length, 'ingredient')}`); };
+      if ($('#s-ph')) $('#s-ph').onclick = () => showPhoto(photoUrl);
+      if (!isNew) {
+        if (s.hasPhoto && !photoUrl) store.photos.get(s.id).then(b => { if (b && $('#s-name')) { photoUrl = URL.createObjectURL(b); const wrap = $('#s-name').parentElement.parentElement; wrap.insertAdjacentHTML('afterbegin', photoHtml()); $('#s-ph').onclick = () => showPhoto(photoUrl); } });
+        $('#s-arch').onclick = () => { s.archived = !s.archived; save(); closeSheet(); render(); toast(s.archived ? `${s.name} archived. History kept; hidden from Today.` : `${s.name} restored`); };
+        $('#s-del').onclick = () => deleteSupp(s);
+        $('#s-photo').onclick = () => pickPhoto('#f-lib', async f => {
+          try { const ocr = await import('./ocr.js'); const { img, url } = await ocr.loadImage(f); const b = await ocr.toJpeg(img); URL.revokeObjectURL(url); await store.photos.put(s.id, b); s.hasPhoto = true; save(); closeSheet(); editSupp(s); toast('Photo saved'); } catch (e) { toast('Couldn’t use that photo'); }
+        });
+      }
+      $('#s-save').onclick = async () => {
+        sync();
+        const name = $('#s-name').value.trim();
+        if (!name) { $('#s-name').focus(); return toast('Give it a name'); }
+        const bad = d.ingredients.filter(i => (i.name && (i.amount === '' || !isFinite(parseFloat(i.amount)))) || (!i.name && i.amount !== '' && i.amount != null));
+        if (bad.length) return toast('Each ingredient needs a name and an amount');
+        const ings = d.ingredients.filter(i => i.name && isFinite(parseFloat(i.amount))).map(i => ({ name: i.name, amount: parseFloat(i.amount), unit: C.normUnit(i.unit) }));
+        const stockV = $('#s-stock').value.trim();
+        const obj = { name, brand: $('#s-brand').value.trim(), form: $('#s-form').value, servingSize: parseFloat($('#s-ss').value.replace(',', '.')) > 0 ? parseFloat($('#s-ss').value.replace(',', '.')) : 1, stock: stockV === '' ? '' : Math.max(0, parseFloat(stockV) || 0), notes: $('#s-notes').value.trim() };
+        if (isNew) {
+          const id = C.uid();
+          S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!photoBlob });
+          if (photoBlob) store.photos.put(id, photoBlob).catch(() => {});
+        } else {
+          const changed = JSON.stringify(ings) !== JSON.stringify(C.ingList(s).map(i => ({ name: i.name, amount: +i.amount, unit: C.normUnit(i.unit) }))) || obj.servingSize !== s.servingSize;
+          const used = S.logs.some(l => l.items.some(it => it.s === s.id));
+          if (changed && used) {
+            const how = await dialog('Apply to past logs?', 'You changed the ingredients or serving size.', [
+              { label: 'Fix all past logs too', value: 'fix' }, { label: 'Only from today (new formula)', value: 'new', cls: 'sec' }, { label: 'Cancel', value: null, cls: 'ghost' }]);
+            if (!how) return;
+            if (how === 'new') { s.past = s.past || []; s.past.push({ until: C.startOfDay(Date.now()), servingSize: s.servingSize, ingredients: s.ingredients }); }
+          }
+          Object.assign(s, obj, { ingredients: ings });
+        }
+        save(); closeSheet();
+        if (isNew && tab === 'log') render(); else render();
+        toast(isNew ? `${name} added ✓` : 'Saved ✓');
+      };
+    },
+  });
+}
+function showPhoto(url) {
+  if (!url) return;
+  const w = document.createElement('div'); w.id = 'dialog-wrap'; w.style.padding = '10px';
+  w.innerHTML = `<img src="${url}" alt="Label photo" style="max-width:100%;max-height:92vh;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.4)">`;
+  w.onclick = () => w.remove();
+  document.body.appendChild(w);
+}
+async function deleteSupp(s) {
+  const n = S.logs.filter(l => l.items.some(it => it.s === s.id)).length;
+  const v = await dialog(`Delete ${s.name}?`, n ? `It appears in ${plural(n, 'log entry', 'log entries')}. Archiving hides it but keeps your history.` : 'This can’t be undone.',
+    n ? [{ label: 'Archive instead', value: 'arch' }, { label: `Delete it and remove it from ${plural(n, 'entry', 'entries')}`, value: 'del', cls: 'danger' }, { label: 'Cancel', value: null, cls: 'ghost' }]
+      : [{ label: 'Delete', value: 'del', cls: 'danger' }, { label: 'Cancel', value: null, cls: 'sec' }]);
+  if (!v) return;
+  if (v === 'arch') { s.archived = true; save(); closeSheet(); render(); return toast(`${s.name} archived`); }
+  S.supps = S.supps.filter(x => x !== s);
+  for (const l of S.logs) l.items = l.items.filter(it => it.s !== s.id);
+  S.logs = S.logs.filter(l => l.items.length);
+  for (const r of S.routines) delete r.items[s.id];
+  S.routines = S.routines.filter(r => Object.keys(r.items).length);
+  delete qty[s.id];
+  store.photos.del(s.id);
+  save(); closeSheet(); render(); toast(`${s.name} deleted`);
+}
+
+/* ================================================================ SHARE / EXPORT */
+const stamp = () => dayKey(Date.now());
+const mkFile = (name, text, type) => new File([text], name, { type });
+async function shareFiles(files, title) {
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files, title }); return true; } catch (e) {
+      if (e && e.name === 'AbortError') return false;
+      // iOS only allows sharing right after a tap. If preparing the file took too long, ask for one more tap.
+      if (e && e.name === 'NotAllowedError') {
+        const go = await dialog(files.length > 1 ? 'Your files are ready' : 'Your file is ready', files.map(f => f.name).join(', '), [{ label: 'Share', value: true }, { label: 'Cancel', value: false, cls: 'sec' }]);
+        if (!go) return false;
+        try { await navigator.share({ files, title }); return true; } catch (e2) { if (e2 && e2.name === 'AbortError') return false; console.warn(e2); }
+      } else console.warn(e);
+    }
+  }
+  for (const f of files) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+  return true;
+}
+async function exportBackup() {
+  const text = await store.backupJSON(S);
+  const ok = await shareFiles([mkFile(`supps-backup-${stamp()}.json`, text, 'application/json')], 'Supps backup');
+  if (ok) { S.settings.lastBackup = Date.now(); save(); toast('Backup created. Keep it in Files or iCloud Drive.'); if (tab === 'log' || tab === 'supps') render(); }
+}
+function openShare(defDays) {
+  import('./pdf.js').catch(() => {});
+  let days = defDays ?? (statDays || 30);
+  const draw = () => {
+    const st = C.computeStats(S, { days });
+    sheet('Share & export', `
+      <div class="seg" id="x-r">${[[30, '30 days'], [90, '90 days'], [365, '1 year'], [0, 'All']].map(([d, l]) => `<button data-d="${d}" class="${d === days ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <p class="tiny muted" style="margin:-4px 4px 10px">${S.logs.length ? `Covers ${esc(C.fmtDate(st.from))} to ${esc(C.fmtDate(st.to))}: ${plural(st.logs.length, 'log')}, ${plural(st.checks.length, 'check-in')}.` : 'Nothing logged yet.'}</p>
+      <div class="menu">
+        <button data-x="pdf"><span class="ic">${ic('doc')}</span><span><b>PDF report for your provider</b><small>Your regimen, daily averages vs. reference values, flags, how you felt, full log</small></span></button>
+        <button data-x="csv"><span class="ic">${ic('table')}</span><span><b>Spreadsheets (CSV)</b><small>Log, daily totals, averages, regimen, check-ins. Opens in Excel, Numbers, Google Sheets</small></span></button>
+        <button data-x="txt"><span class="ic">${ic('text')}</span><span><b>Copy text summary</b><small>Paste into a patient-portal message or email</small></span></button>
+      </div>
+      <div class="menu">
+        <button data-x="backup"><span class="ic">${ic('save')}</span><span><b>Back up everything</b><small>${S.settings.lastBackup ? `Last backup ${esc(fmtDay(S.settings.lastBackup))}` : 'Never backed up'} · save to Files or iCloud Drive</small></span></button>
+        <button data-x="restore"><span class="ic">${ic('upload')}</span><span><b>Restore from backup</b><small>Replaces the data on this phone</small></span></button>
+      </div>
+      <label class="f">Name on reports (optional)</label><input class="in" id="x-name" value="${esc(S.settings.reportName || '')}" placeholder="e.g. your name and date of birth" autocomplete="off">
+      <p class="tiny muted" style="margin:10px 4px">Your data lives only on this phone. Nothing leaves it unless you share a file.</p>
+      <details class="more"><summary>More</summary>
+        ${S.demo ? '<p class="small muted">You are looking at sample data.</p>' : ''}
+        ${!S.supps.length ? '<button class="btn sec" id="x-demo" style="margin-bottom:8px">Load sample data</button>' : ''}
+        <button class="btn danger" id="x-wipe">Erase all data on this phone</button></details>`, {
+      onMount: sh => {
+        $('#x-r').onclick = e => { const b = e.target.closest('[data-d]'); if (b) { days = +b.dataset.d; draw(); } };
+        $('#x-name').onchange = e => { S.settings.reportName = e.target.value.trim(); save(); };
+        $$('[data-x]', sh).forEach(b => b.onclick = () => doExport(b.dataset.x, days));
+        if ($('#x-demo')) $('#x-demo').onclick = () => { closeSheet(); loadDemo(); };
+        $('#x-wipe').onclick = wipe;
+      },
+    });
+  };
+  draw();
+}
+async function doExport(kind, days) {
+  const nm = $('#x-name'); if (nm) { S.settings.reportName = nm.value.trim(); save(); }
+  if ((kind === 'pdf' || kind === 'csv' || kind === 'txt') && !S.logs.length) return toast('Log some supplements first');
+  const st = C.computeStats(S, { days });
+  const tag = `${dayKey(st.from)}_to_${dayKey(st.to)}`;
+  if (kind === 'pdf') {
+    toast('Making PDF…', null, null, 1500);
+    try {
+      const { reportPDF } = await import('./pdf.js');
+      const bytes = reportPDF(S, st, { name: S.settings.reportName });
+      await shareFiles([new File([bytes], `supplement-report-${tag}.pdf`, { type: 'application/pdf' })], 'Supplement report');
+    } catch (e) { console.error(e); toast('Couldn’t make the PDF'); }
+  }
+  if (kind === 'csv') {
+    await shareFiles([
+      mkFile(`supps-log-${tag}.csv`, C.csvLog(S, st.from), 'text/csv'),
+      mkFile(`supps-daily-totals-${tag}.csv`, C.csvDaily(S, st), 'text/csv'),
+      mkFile(`supps-averages-${tag}.csv`, C.csvTotals(S, st), 'text/csv'),
+      mkFile(`supps-regimen-${tag}.csv`, C.csvRegimen(S, st), 'text/csv'),
+      ...(S.checkins.length ? [mkFile(`supps-checkins-${stamp()}.csv`, C.csvCheckins(S), 'text/csv')] : []),
+    ], 'Supplement data');
+  }
+  if (kind === 'txt') {
+    const t = C.textSummary(S, st, { name: S.settings.reportName });
+    try { await navigator.clipboard.writeText(t); toast('Summary copied. Paste it into a message.'); }
+    catch (e) { await shareFiles([mkFile(`supplement-summary-${tag}.txt`, t, 'text/plain')], 'Supplement summary'); }
+  }
+  if (kind === 'backup') exportBackup();
+  if (kind === 'restore') pickPhoto('#f-json', async f => {
+    try {
+      const text = await f.text();
+      const d = JSON.parse(text);
+      if (!Array.isArray(d.supps) || !Array.isArray(d.logs)) throw new Error('bad');
+      if (!(await confirmBox('Replace data on this phone?', `The backup has ${plural(d.supps.length, 'supplement')} and ${plural(d.logs.length, 'log')}. What's on this phone now will be replaced.`, 'Restore', true))) return;
+      S = await store.restoreJSON(text);
+      save(); closeSheet(); qty = {}; go('log'); toast('Backup restored ✓');
+    } catch (e) { if (e.message !== 'bad' && !(e instanceof SyntaxError)) console.error(e); toast('That file isn’t a Supps backup'); }
+  });
+}
+async function wipe() {
+  if (!(await confirmBox('Erase everything?', 'All supplements, logs, check-ins and photos on this phone will be deleted. Make a backup first if unsure.', 'Erase', true))) return;
+  if (!(await confirmBox('Really erase?', 'This can’t be undone.', 'Erase everything', true))) return;
+  S = C.blankState(); save(); await store.photos.clear(); qty = {}; closeSheet(); go('log'); toast('All data erased');
+}
+
+/* ================================================================ SAMPLE DATA */
+function loadDemo() {
+  const mk = (name, brand, form, ss, ings, stock) => ({ id: C.uid(), name, brand, form, servingSize: ss, stock, created: Date.now(), ingredients: ings.map(([n, a, u]) => ({ name: n, amount: a, unit: u })) });
+  const sp = [
+    mk('Multivitamin', 'Sample Brand', 'tablet', 2, [['Vitamin A (as retinyl acetate and 50% as beta-carotene)', 900, 'mcg'], ['Vitamin C (as ascorbic acid)', 250, 'mg'], ['Vitamin D3 (as cholecalciferol)', 25, 'mcg'], ['Vitamin E (as d-alpha tocopheryl succinate)', 30, 'mg'], ['Thiamin', 1.2, 'mg'], ['Riboflavin', 1.3, 'mg'], ['Niacin (as niacinamide)', 16, 'mg'], ['Vitamin B6', 2, 'mg'], ['Folate (as folic acid)', 680, 'mcg DFE'], ['Vitamin B12', 50, 'mcg'], ['Zinc (as zinc oxide)', 11, 'mg'], ['Selenium', 55, 'mcg'], ['Magnesium (as magnesium oxide)', 100, 'mg']], 90),
+    mk('Vitamin D3 + K2', 'Sample Brand', 'softgel', 1, [['Vitamin D3 (as cholecalciferol)', 125, 'mcg'], ['Vitamin K2 (as menaquinone-7)', 100, 'mcg']], 40),
+    mk('Magnesium Glycinate', 'Sample Brand', 'capsule', 2, [['Magnesium (as magnesium glycinate)', 200, 'mg']], 18),
+    mk('Fish Oil', 'Sample Brand', 'softgel', 2, [['EPA', 650, 'mg'], ['DHA', 450, 'mg']], 60),
+    mk('Vitamin C', 'Sample Brand', 'capsule', 1, [['Vitamin C (as ascorbic acid)', 500, 'mg']], 100),
+    mk('Zinc', 'Sample Brand', 'capsule', 1, [['Zinc (as zinc picolinate)', 30, 'mg']], 50),
+  ];
+  S = C.blankState(); S.supps = sp; S.demo = true;
+  const now = Date.now();
+  let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let d = 41; d >= 1; d--) {
+    const base = C.startOfDay(C.addDays(now, -d));
+    if (rnd() < .9) {
+      const its = [{ s: sp[0].id, q: 2 }, { s: sp[1].id, q: 1 }, { s: sp[3].id, q: 2 }];
+      if (rnd() < .55) its.push({ s: sp[4].id, q: rnd() < .3 ? 2 : 1 });
+      if (d < 25 && rnd() < .5) its.push({ s: sp[5].id, q: 1 });
+      S.logs.push({ id: C.uid(), ts: base + 8 * 36e5 + Math.floor(rnd() * 50) * 6e4, items: its });
+    }
+    if (rnd() < .82) S.logs.push({ id: C.uid(), ts: base + 21 * 36e5 + Math.floor(rnd() * 40) * 6e4, items: [{ s: sp[2].id, q: 2 }] });
+    if (rnd() < .7) S.checkins.push({ id: C.uid(), ts: base + 20 * 36e5, energy: 2 + Math.round(rnd() * 3), mood: 3 + Math.round(rnd() * 2), sleep: 2 + Math.round(rnd() * 3), digestion: 3 + Math.round(rnd() * 2), ...(rnd() < .2 ? { pain: 2, note: 'Mild headache in the afternoon' } : {}) });
+  }
+  S.routines = [{ id: C.uid(), name: 'Morning', items: { [sp[0].id]: 2, [sp[1].id]: 1, [sp[3].id]: 2 } }, { id: C.uid(), name: 'Evening', items: { [sp[2].id]: 2 } }];
+  save(); qty = {}; go('log');
+  toast('Sample data loaded. Erase it in Share & export → More.', null, null, 5000);
+}
+
+/* ================================================================ BOOT */
+window.addEventListener('supps:save-error', () => toast('Phone storage is full. Make a backup, then remove old photos.', 'Backup', exportBackup, 8000));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && tab === 'log' && !sheetOpen()) renderLog(); });
+let lastDay = dayKey(Date.now());
+setInterval(() => { const k = dayKey(Date.now()); if (k !== lastDay) { lastDay = k; if (!sheetOpen()) render(); } }, 60000);
+$('#sheet-bg').onclick = closeSheet;
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+render();
+store.persist();
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloading) { reloading = true; location.reload(); } });
+  navigator.serviceWorker.register('sw.js').then(reg => {
+    // A new version waits until the app is idle (nothing half-done), then applies itself.
+    const busy = () => sheetOpen() || Object.values(qty).some(v => v > 0) || document.getElementById('dialog-wrap');
+    const apply = () => { if (reg.waiting && !busy()) reg.waiting.postMessage('skipWaiting'); };
+    const offer = () => { if (hadController && !busy()) { toast('Updating to the latest version…', null, null, 1500); setTimeout(apply, 1200); } };
+    if (reg.waiting) offer();
+    reg.addEventListener('updatefound', () => {
+      const nw = reg.installing;
+      if (nw) nw.addEventListener('statechange', () => { if (nw.state === 'installed') offer(); });
+    });
+    let lastCheck = Date.now();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      if (reg.waiting) apply();
+      else if (Date.now() - lastCheck > 30 * 60e3) { lastCheck = Date.now(); reg.update().catch(() => {}); }
+    });
+  }).catch(() => {});
+}
+window.__supps = { C, get S() { return S; }, set S(v) { S = v; }, render, store };
