@@ -208,8 +208,9 @@ Folate (as folic acid)                          680 mcg DFE        170%
 Pantothenic Acid (as d-calcium                       10mg                        200%
 pantothenate)
 lodine (as potassium iodide)                        150 meg                 100%`);
-  assert.deepEqual(brief(r), ['Vitamin A=900 mcg', 'Thiamin (B1)=1.2 mg', 'Riboflavin (B2)=1.3 mg', 'Folate (B9)=680 mcg DFE', 'Pantothenic acid (B5)=10 mg', 'Iodine=150 mcg']);
-  assert.equal(r.ingredients[4].name, 'Pantothenic Acid (as d-calcium pantothenate)');
+  // "250 m n an" is a smudged "250 mg"
+  assert.deepEqual(brief(r), ['Vitamin A=900 mcg', 'Vitamin C=250 mg', 'Thiamin (B1)=1.2 mg', 'Riboflavin (B2)=1.3 mg', 'Folate (B9)=680 mcg DFE', 'Pantothenic acid (B5)=10 mg', 'Iodine=150 mcg']);
+  assert.equal(r.ingredients[5].name, 'Pantothenic Acid (as d-calcium pantothenate)');
 });
 
 test('wrapped alternate amount in the amount column', () => {

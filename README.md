@@ -27,13 +27,14 @@ Reference values: FDA Daily Values (2016 label rule) and National Academies uppe
 No build step. The app is plain HTML, CSS and JavaScript modules in `docs/` (served by GitHub Pages).
 
 ```sh
-node --test test/*.test.mjs                 # parser, stats, exports, PDF
+node --test test/*.test.mjs                 # parser, Live Text layouts, camera-text repair, photo clean-up, stats, exports, PDF
 (cd docs && python3 -m http.server 8080) &  # serve locally
 node test/e2e.mjs                           # full run in headless Chrome at iPhone size (needs Playwright)
 ```
 
 - `docs/js/core.js`: label parser, units, reference values, statistics, CSV/text exports (no DOM)
 - `docs/js/app.js`: screens; `ui.js`: sheets, dialogs, icons, charts; `store.js`: localStorage and IndexedDB (photos), backup/restore
-- `docs/js/ocr.js`: on-device label reading; `docs/ocr/`: tesseract.js 7.0.0 and the English model (Apache-2.0). iPhones start with the basic engine build (the SIMD builds have failed on iPhones in other apps); every engine start reads a test label, and a build that fails switches to the other one.
+- `docs/js/prep.js`: photo clean-up before reading (no DOM): finds the white Supplement Facts panel, evens out the light, finds the printed lines between rows, straightens the rows along them (tilted and curved labels, such as tubs) and erases the lines and the panel border.
+- `docs/js/ocr.js`: on-device label reading. The cleaned-up panel is read up to three times (grey, grey at 3/4 size, black and white) until a reading is clean, and the readings are combined row by row (`mergeReads` in core.js); the whole photo is read as before when no panel is found. `docs/ocr/`: tesseract.js 7.0.0 and the English model (Apache-2.0). iPhones start with the basic engine build (the SIMD builds have failed on iPhones in other apps); every engine start reads a test label, and a build that fails switches to the other one.
 - `docs/js/pdf.js`: dependency-free PDF report writer
 - `docs/sw.js`: offline cache. When you change files, bump `VERSION` here and `APP_VERSION` in `docs/js/core.js` to the same value: an update installs only when every downloaded file is from that version (a unit test checks they match).

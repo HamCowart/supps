@@ -6,10 +6,11 @@
 // A namespace import: if core.js is ever from another app version, a missing export is undefined here
 // (and caught) instead of stopping this whole module from loading.
 import * as C from './core.js';
+import * as P from './prep.js';
 
 const BASE = new URL('../ocr/', import.meta.url).href;
 let worker = null, workerP = null, idleT = null, progressCb = null, build = null;
-const info = { build: null, tried: [], lastError: null, photo: null };
+const info = { build: null, tried: [], lastError: null, photo: null, panel: null };
 
 /* ---------- errors that say which step failed ---------- */
 const STEP_TEXT = {
@@ -282,19 +283,57 @@ function boxBlur(a, w, h, r) {
   }
   return o;
 }
-const AMT = /\d\s*(mg|mcg|meg|iu|g|cfu)\b/i;
-function textFrom(data) {
+/* The Supplement Facts panel, cut out of the photo at a size the reader likes (about 2000 px across), with the
+   light evened out, the rows straightened along the printed lines and the lines erased (prep.js).
+   Returns two canvases (grey, and black-and-white) or null if the clean-up can't run here. */
+function panelImages(base) {
+  const W = base.width, H = base.height;
+  const small = draw(base, 500);
+  let box = null;
+  try {
+    const sx = small.getContext('2d', { willReadFrequently: true });
+    box = P.findPanel(sx.getImageData(0, 0, small.width, small.height).data, small.width, small.height);
+  } finally { free(small); }
+  const b = box || { x: 0, y: 0, w: 1, h: 1 };
+  const pw = b.w * W, ph = b.h * H;
+  let sc = Math.min(2.5, 2000 / pw);
+  if (pw * sc * ph * sc > 6e6) sc = Math.sqrt(6e6 / (pw * ph));
+  const w = Math.max(1, Math.round(pw * sc)), h = Math.max(1, Math.round(ph * sc));
+  const gray = document.createElement('canvas'); gray.width = w; gray.height = h;
+  const gx = gray.getContext('2d', { willReadFrequently: true });
+  if (!gx) { free(gray); throw new ReadError('memory', 'The browser refused a drawing surface (canvas memory limit)'); }
+  gx.imageSmoothingQuality = 'high';
+  gx.drawImage(base, b.x * W, b.y * H, pw, ph, 0, 0, w, h);
+  const d = gx.getImageData(0, 0, w, h);
+  const r = P.cleanPanel(P.toGray(d.data, w * h), w, h);
+  P.toRGBA(r.gray, d.data); gx.putImageData(d, 0, 0);
+  const bw = document.createElement('canvas'); bw.width = w; bw.height = h;
+  const bx = bw.getContext('2d');
+  if (!bx) { free(gray); free(bw); throw new ReadError('memory', 'The browser refused a drawing surface (canvas memory limit)'); }
+  P.toRGBA(r.bw, d.data); bx.putImageData(d, 0, 0);
+  // the grey copy at three quarters size: the reader makes different mistakes at another size
+  const small3 = draw(gray, Math.round(Math.max(w, h) * 0.75));
+  info.panel = `${box ? `panel ${Math.round(b.w * 100)}%×${Math.round(b.h * 100)}% of the photo` : 'no panel found'}, ${w}×${h}, ${r.rules} lines, tilt ${r.tilt}°`;
+  return { gray, bw, small: small3 };
+}
+// A reading that needs no second look: several rows, every name recognised, nearly every row's %DV matching.
+const complete = r => { const g = r.ingredients; return g.length >= 3 && !g.some(i => i.check) && g.filter(i => i.dv != null).length >= g.length * 0.8; };
+
+const AMT = /\d\s*(mg|mcg|meg|iu|g|cfu|m[a-z0-9]?)\b/i;
+// The reader's lines, without the ones it is unsure of (unless they hold an amount). On a cleaned-up panel
+// (loose) nearly everything is label text, so only real noise is dropped.
+function textFrom(data, loose = false) {
   const out = []; let cs = 0, n = 0;
   for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
     const t = (l.text || '').replace(/\n$/, '');
-    if (l.confidence >= 55 || (l.confidence >= 35 && AMT.test(t))) { out.push(t); cs += l.confidence; n++; }
+    if (loose ? l.confidence >= 30 || AMT.test(t) : l.confidence >= 55 || (l.confidence >= 35 && AMT.test(t))) { out.push(t); cs += l.confidence; n++; }
   }
   if (!out.length && data.text) return { text: data.text, conf: data.confidence || 0 };
   return { text: out.join('\n'), conf: n ? cs / n : 0 };
 }
 // A parsing bug must not lose the photo or the text: fall back to "no ingredients found" and note the error.
 function safeParse(text) {
-  try { return C.parseLabel(text); } catch (e) {
+  try { return C.parseLabel(text, { ocr: true }); } catch (e) {
     info.lastError = 'parsing: ' + describe(e); console.warn(e);
     return { servingSize: 1, form: 'capsule', ingredients: [], name: '', text, parseError: describe(e) };
   }
@@ -302,6 +341,9 @@ function safeParse(text) {
 function safeIdeas(lines) {
   try { return C.frontIdeas(lines) || {}; } catch (e) { info.lastError = 'front: ' + describe(e); console.warn(e); return {}; }
 }
+// The texts of the last label's readings (for tests and for finding out why a label read badly).
+const reads = [];
+export const lastReads = () => reads.slice();
 const score = r => r.ingredients.reduce((a, i) => a + 1 + (typeof i.dv === 'number' && !i.check ? 0.5 : 0) - (i.check ? 0.7 : 0), 0);
 const loadingMsg = 'Loading text reader (first time only)…';
 
@@ -311,7 +353,7 @@ export function readLabel(file, onProgress = () => {}) { return serial(() => rea
 async function readLabelNow(file, onProgress) {
   const t0 = performance.now(), made = [];
   onProgress(0.03, 'Preparing photo…');
-  const base = await openPhoto(file);
+  const base = await openPhoto(file, 3000);
   made.push(base);
   try {
     const photo = await toJpeg(base);
@@ -320,22 +362,47 @@ async function readLabelNow(file, onProgress) {
       if (/recogniz/i.test(status)) onProgress(lo + span * p, stage);
       else onProgress(0.05 + 0.2 * p, /load|initializ/i.test(status) ? loadingMsg : stage);
     };
-    const run = async (canvas, label) => {
+    reads.length = 0;
+    const run = async (canvas, label, loose = false) => {
       stage = label;
-      const t = textFrom(await recognize(canvas)), parsed = safeParse(t.text);
+      const t = textFrom(await recognize(canvas), loose), parsed = safeParse(t.text);
+      reads.push({ label, text: t.text, conf: Math.round(t.conf) });
       return { parsed, text: t.text, conf: t.conf, s: score(parsed) };
     };
-    lo = 0.25; span = 0.45;
-    const c1 = draw(base, 2000); made.push(c1);
-    let best = await run(c1, 'Reading label…');
-    const ings = best.parsed.ingredients;
-    const weak = ings.length < 2 || best.conf < 78 || ings.filter(i => i.check).length >= 2;
-    if (weak) {
-      lo = 0.7; span = 0.25;
-      const n = normalized(c1); made.push(n);
-      const alt = await run(n, 'Reading again with glare correction…');
-      if (alt.s > best.s) best = alt;
-      free(n);
+    let best = null;
+    // 1. the panel, cleaned up: read the grey copy, and the black-and-white one too unless the first was clean
+    let panel = null;
+    try { panel = panelImages(base); } catch (e) { if (e instanceof ReadError) throw e; info.lastError = 'clean-up: ' + describe(e); console.warn(e); }
+    if (panel) {
+      // read the grey copy; unless that reading is clean, read the smaller copy and the black-and-white one too
+      // and combine them row by row (each reading gets different letters wrong)
+      made.push(panel.gray, panel.bw, panel.small);
+      const passes = [[panel.gray, 'Reading label…', 0.25, 0.3], [panel.small, 'Reading it again to check…', 0.55, 0.2], [panel.bw, 'Checking once more…', 0.75, 0.15]];
+      for (const [canvas, label, l, sp] of passes) {
+        if (best && complete(best.parsed)) break;
+        lo = l; span = sp;
+        const alt = await run(canvas, label, true);
+        free(canvas);
+        if (!best) { best = alt; continue; }
+        try {
+          const merged = C.mergeReads(best.parsed, alt.parsed);
+          best = { parsed: merged, text: best.s >= alt.s ? best.text : alt.text, conf: Math.max(best.conf, alt.conf), s: score(merged) };
+        } catch (e) { info.lastError = 'merging: ' + describe(e); console.warn(e); if (alt.s > best.s) best = alt; }
+      }
+    }
+    // 2. the whole photo, as it is and evened out (no panel, or the panel read badly)
+    if (!best || best.parsed.ingredients.length < 2) {
+      lo = 0.9; span = 0.05;
+      const c1 = draw(base, 2000); made.push(c1);
+      const alt = await run(c1, 'Reading the whole photo…');
+      if (!best || alt.s > best.s) best = alt;
+      if (best.parsed.ingredients.length < 2) {
+        const n = normalized(c1); made.push(n);
+        const alt2 = await run(n, 'Reading again with glare correction…');
+        if (alt2.s > best.s) best = alt2;
+        free(n);
+      }
+      free(c1);
     }
     if (!best.parsed.ingredients.length) {
       for (const rot of [90, 270]) {
@@ -401,6 +468,7 @@ export function diagnose() {
     tried: info.tried.join(' → ') || 'nothing yet',
     'last error': info.lastError || 'none',
     photo: info.photo || 'none yet',
+    'label clean-up': info.panel || 'not used yet',
     webassembly: typeof WebAssembly === 'object' ? (simdOK() ? 'yes, with SIMD' : 'yes, no SIMD') : 'no',
     online: navigator.onLine !== false ? 'yes' : 'no',
     'home screen app': (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone ? 'yes' : 'no',

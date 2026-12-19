@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.2.1';
+export const APP_VERSION = '2.3.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -33,7 +33,7 @@ export const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : (many ||
 
 /* ------------------------------------------------------------------ units */
 export const UNIT_CHOICES = ['mg', 'mcg', 'g', 'IU', 'mcg DFE', 'mcg RAE', 'mg NE', 'B CFU', 'M CFU', 'ml', 'kcal'];
-const MCG_RE = 'mcg|µg|μg|ug|meg|mog|mcq|rncg|mcg\\.|micrograms?';
+const MCG_RE = 'mcg|µg|μg|ug|meg|mog|mcq|mc9|mca|rncg|mcg\\.|micrograms?';
 export function normUnit(u) {
   const s = String(u ?? '').trim();
   const l = s.toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '');
@@ -44,6 +44,7 @@ export function normUnit(u) {
   if (/^mg ?ne$/.test(l)) return 'mg NE';
   if (/^mg ?(α-?te|a-?te|alpha-?te|at|alpha-tocopherol|dfe|gae)$/.test(l)) return 'mg';
   if (/^(mg|rng|mq|mgs|milligrams?)$/.test(l)) return 'mg';
+  if (/^(m[a-z0-9]{0,2}|™)$/.test(l) && !/^m(l|in|o|on)$/.test(l)) return 'mg'; // a smudged "mg" from the camera
   if (/^(g|gm|grams?)$/.test(l)) return 'g';
   if (/^(iu|i\.u|l\.u|1u|lu|ius)$/.test(l)) return 'IU';
   if (/^(billion|bil|b)( ?cfus?)?$/.test(l)) return 'B CFU';
@@ -164,6 +165,7 @@ const ALIASES = [
   [/^melatonin/, 'Melatonin'],
   [/^(l-)?theanine/, 'L-Theanine'],
   [/^n-?acetyl[- ]?(l-)?cysteine|^nac\b/, 'NAC'],
+  [/glutathione\b/, 'Glutathione'],
   [/^(alpha|α|r)[- ]?lipoic|^r-?ala\b/, 'Alpha-lipoic acid'],
   [/^(alpha|α)[- ]?linolenic/, 'ALA (omega-3)'],
   [/^curcumin/, 'Curcumin'], [/^turmeric/, 'Turmeric'],
@@ -193,6 +195,7 @@ export function sentenceCase(s) {
 }
 export function stripName(name) {
   return String(name || '').toLowerCase()
+    .replace(/^[a-z][\w\-]*\s*[®™]\s*(?=[a-z])/, '') // a trademark first ("Albion® Magnesium ...") is the brand
     .replace(/[®™©*†‡§]/g, ' ').replace(/[’`]/g, "'")
     .replace(/\([^)]*\)?|\[[^\]]*\]?/g, ' ')
     .replace(/\s*[,;]?\s+\b(as|from|providing|supplying|yielding|standardized)\b.*$/, '')
@@ -303,7 +306,8 @@ export function guessForm(s) {
 
 /* ------------------------------------------------------------ label parser */
 const NUM = String.raw`(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)`;
-const UNIT = String.raw`(mcg\s*DFE|mcg\s*RAE|mg\s*NE|mg\s*(?:α-?TE|a-?TE|alpha-?TE|AT)|mcg|µg|μg|mg|grams?|g|IU|billion(?:\s*CFUs?)?|million\s*CFUs?|CFUs?|kcal|mL)`;
+const UNIT = String.raw`(mcg\s*DFE|mcg\s*RAE|mg\s*NE|mg\s*(?:α-?TE|a-?TE|alpha-?TE|AT)|mcg|µg|μg|mg|grams?|g|IU|billion(?:\s*CFUs?)?|million\s*CFUs?|CFUs?|kcal|mL|m[a-z0-9]{0,2}|™)`;
+const CLEAN_UNIT = /^(mcg|µg|μg|mg|grams?|g|iu|kcal|ml|billion|million|cfus?)\b/i;
 const AMT_RE = new RegExp(`${NUM}\\s*${UNIT}(?![a-z0-9])`, 'gi');
 const END_RE = /^\W{0,3}(percent daily values?|%?\s*daily values? (is |are )?not established|other ingredients|other ingr|ingredients\s*:|inactive ingredients|contains\s*:|allergen|suggested use|directions|recommended use|warning|caution|keep out of reach|store (in|at)|manufactured|distributed|made in|packaged|these statements|this statement|free of|does not contain|no (artificial|gluten)|gluten[- ]free|vegan|non-?gmo)/i;
 const SKIP_RE = /serving\s*size|servings?\s*per|amount\s*per|^\W*%\s*(daily value|dv)\W*$|^\W*(daily value|%dv|dv)\W*$|^\W*amount\W*$|^\W*each\b.*\bcontains?\W*$|^\W*supplement\s*facts\W*$|^\W*nutrition\s*facts\W*$|^\W*calories\b(?!.*\bkcal\b)|^\W*per serving\W*$/i;
@@ -311,7 +315,7 @@ const DV_ONLY_RE = /^\W{0,2}(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%\s*[*†‡]*\W{0,2}$/
 const MARK_ONLY_RE = /^\s*[*†‡]{1,3}\s*$/;
 const WORDNUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, half: 0.5 };
 
-export function normalizeOcrText(text) {
+export function normalizeOcrText(text, ocr = false) {
   let t = String(text || '').replace(/\r/g, '').replace(/\t/g, '  ')
     .replace(/[|¦]/g, ' ').replace(/[’‘`]/g, "'").replace(/[“”]/g, '"').replace(/\u00a0/g, ' ')
     .replace(/[—–]/g, '-');
@@ -319,10 +323,21 @@ export function normalizeOcrText(text) {
   // OCR digit confusions next to units: 1O0 mg -> 100 mg, l5 mg -> 15 mg
   t = t.replace(/(^|[\s(])([0-9OolI]{1,6}(?:[.,][0-9OolI]{1,3})*)(\s*(?:mcg|mg|meg|mog|rng|iu|g\b|µg|ug))/gi, (m, a, n, u) =>
     /\d/.test(n) ? a + n.replace(/[Oo]/g, '0').replace(/[lI]/g, '1') + u : m);
+  t = t.replace(/(^|[\s(])0(\d)(?=\s*(?:mcg|mg|meg|g)\b)/gi, (m, a, d) => `${a}0.${d}`); // "05 mg": the point was lost
   t = t.replace(/(\d)\s*(?:µg|μg|ug|meg|mog|mcq|rncg|pg|yg)(?![a-z])/gi, '$1 mcg')
     .replace(/(\d)\s*(?:rng|mq|mgs|mg\.)(?![a-z])/gi, '$1 mg')
     .replace(/(\d)\s*(?:I\.\s?U\.?|l\.\s?U\.?|1U|lU|IUs)(?![a-z])/g, '$1 IU')
     .replace(/(\d)\s*(?:mcg\.)/gi, '$1 mcg');
+  // bits of the panel's border at line starts: "| Niacin", "{| Zinc", "4 and Sea Salt)"
+  t = t.replace(/(\d)\.(\d{3})(?=\s*%)/g, '$1,$2'); // "4.167%" is 4,167%
+  t = t.replace(/^[ \t]*[|{}\[\]!¦©®™•·“”"'‘’:;]+[ \t]+/gm, '').replace(/^[ \t]*[\d|{}\[\]!]{1,2}[ \t]+(?=(?:and|or|as|from|with|providing|plus)\b)/gm, '');
+  // camera text: "5S mg" (a smudge after the 5) and "§ mg" (a 5 read as §)
+  if (ocr) t = t.replace(/([A-Za-z])['’`]@/g, '$1@')
+    .replace(/(\d)\s*['’‘`"]\s*(?=(?:mcg|mg|meg|g)\b)/g, '$1 ')   // "200 'mg"
+    .replace(/(^|\s)7{3,}(?=\d)/g, '$1');                         // "7777200 mg": a smudged rule line before 200
+  if (ocr) t = t.replace(/(\d)[Ss§](?=\s*(?:mcg|mg|meg|g)\b)/g, '$1').replace(/(^|\s)§(?=\s*(?:mcg|mg|meg|g)\b)/g, (m, a) => a + '5');
+  // camera text: a stray digit from the panel's border before a wrapped name ("4 Calcium Citrate)")
+  if (ocr) t = t.split('\n').map(l => (findAmount(l) ? l : l.replace(/^[ \t]*\d{1,2}[ \t]+(?=[A-Za-z])/, ''))).join('\n');
   // common OCR slips in names
   t = t.replace(/\bv[il1|]t[a@]?(?:m|rn)[il1|]n\b/gi, 'Vitamin')
     .replace(/\bvitamin\s*8\s*-?\s*(\d{1,2})\b/gi, 'Vitamin B$1')
@@ -393,13 +408,20 @@ const looksName = s => /[a-z]{2,}/i.test(s) && !/^\W*\d+\W*$/.test(s);
 const continues = s => /^[a-z(\[]/.test(s) || /^(and|or|as|from|providing|supplying|yielding|standardized|containing|with|plus)\b/i.test(s);
 const openEnd = s => parenDelta(s) > 0 || /[,(&+\-\/]$|\b(and|or|as|from|of|with|providing|plus)$/i.test(s);
 
+const COUNT = String.raw`(\d\s*\/\s*\d|\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)`;
+const FORM_WORD = String.raw`(?:level\s+|rounded\s+|heaping\s+|full\s+)?(scoops?|sticks?|stick\s*packs?|packets?|sachets?|capsules?|caps|vcaps?|softgels?|tablets?|caplets?|gumm(?:y|ies)|chewables?|lozenges?|tsp|teaspoons?|tbsp|tablespoons?|droppers?|drops?|sprays?|pumps?)`;
+const toCount = raw => { raw = String(raw || '').toLowerCase().replace(/\s/g, ''); return raw.includes('/') ? raw.split('/')[0] / raw.split('/')[1] : WORDNUM[raw] || parseFloat(raw) || null; };
 export function parseServing(t) {
   const out = { servingSize: null, form: null, servingsPerContainer: null };
-  const ss = t.match(/serving\s*size\s*[:\-]?\s*(\d\s*\/\s*\d|\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half)?\s*([^\n]*)/i);
+  const ss = t.match(/serving\s*size\s*[:\-]?\s*([^\n]*)/i);
   if (ss) {
-    const raw = (ss[1] || '').toLowerCase().replace(/\s/g, '');
-    out.servingSize = raw.includes('/') ? raw.split('/')[0] / raw.split('/')[1] : WORDNUM[raw] || parseFloat(raw) || null;
-    out.form = guessForm(String(ss[2] || '').replace(/\(.*$/, '')) || guessForm(ss[2]);
+    const s = ss[1];
+    const lead = s.match(new RegExp(`^${COUNT}\\s*([a-z.]*)`, 'i'));
+    const counted = s.match(new RegExp(`${COUNT}\\s*${FORM_WORD}`, 'i'));
+    if (lead && !/^(g|gm|grams?|mg|mcg|ml|oz|fl|kcal|cal|calories)\.?$/i.test(lead[2])) out.servingSize = toCount(lead[1]);
+    else if (counted) out.servingSize = toCount(counted[1]); // "6.5 Grams (Approx. 1 Scoop)": the weight comes first
+    else if (lead) out.servingSize = 1;
+    out.form = guessForm(s.replace(/\(.*$/, '')) || guessForm(s);
   }
   if (!out.servingSize) {
     const ap = t.match(/amount\s*per\s*(\d+|one|two|three|four)\s+([a-z ]+)/i);
@@ -412,9 +434,10 @@ export function parseServing(t) {
   return out;
 }
 
-export function parseLabel(text) {
+export function parseLabel(text, opts = {}) {
   const raw = String(text || '');
-  const t = normalizeOcrText(raw);
+  const ocr = !!opts.ocr;
+  const t = normalizeOcrText(raw, ocr);
   const sv = parseServing(t);
   const out = {
     servingSize: sv.servingSize || 1,
@@ -434,16 +457,86 @@ export function parseLabel(text) {
   }
   if (lastHdr >= 0) starts.add(lastHdr + 1);
   let best = null;
+  const consider = r => {
+    if (!r) return;
+    r = finish(r, ocr);
+    const score = r.length * 10 + r.filter(i => i.dv != null).length + r.filter(i => isKnown(canonKey(i.name, i.unit))).length * 2 - r.filter(i => i.check).length;
+    if (!best || score > best.score) best = { score, r };
+  };
   for (const st of starts) {
     if (st >= lines.length) continue;
-    const r = parseLines(lines, st);
-    const score = r.length * 10 + r.filter(i => i.dv != null).length - st * 0.01;
-    if (!best || score > best.score) best = { score, r };
+    consider(parseLines(lines, st));
   }
+  // Live Text often copies a table column by column: all names, then all amounts (or numbers, then units), then %DV.
+  consider(parseColumns(lines, facts >= 0 ? facts + 1 : 0));
   out.ingredients = best ? best.r : [];
   out.name = guessName(out.ingredients);
   if (out.servingsPerContainer) out.stock = Math.round(out.servingsPerContainer * out.servingSize);
   return out;
+}
+
+// How messy a name looks: stray symbols and odd short bits ("Hl Brndx* Glutathione" > "Brandix® L-Glutathione")
+const junk = n => String(n || '').split(/\s+/).filter(w => /[*@~_=|<>{}\\"“”]|^\W+$/.test(w) || (/^[A-Za-z]{1,2}$/.test(w) && !/^(as|of|or|in|to|from|and|a|b|c|d|e|k|l|n)$/i.test(w))).length;
+/* Two readings of one photo (e.g. grey and black-and-white): line their rows up by amount, then keep for each row
+   the clearer name and the %DV that fits. Rows that only the other reading found are added when they look clean. */
+export function mergeReads(a, b) {
+  const sc = r => r.ingredients.reduce((s, i) => s + 1 + (typeof i.dv === 'number' && !i.check ? 0.5 : 0) - (i.check ? 0.7 : 0), 0);
+  const [P, Q] = sc(b) > sc(a) ? [b, a] : [a, b];
+  const A = P.ingredients, B = Q.ingredients, n = A.length, m = B.length;
+  const amt = x => (x.orig != null ? x.orig : x.amount);
+  const same = (x, y) => (amt(x) === amt(y) || x.amount === y.amount) && normUnit(x.unit) === normUnit(y.unit);
+  const key = x => canonKey(x.name, x.unit);
+  const nameOk = x => !/name was hard/.test(x.check || '') && isKnown(key(x));
+  // longest common run of rows with the same amounts, in order
+  const L = [];
+  for (let i = 0; i <= n; i++) L.push(new Int16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = same(A[i], B[j]) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  const both = (x, y) => {
+    const known = z => isKnown(key(z));
+    // a "name" that swallowed other rows ("Potassium (... 7777200 'mg 4% ... Pomegranate ...") is never taken
+    const sane = z => z.name.length <= 90 && !/%|daily\s*value|\d\s*\W?\s*(mg|mcg)\b/i.test(z.name) && junk(z.name) <= 2;
+    const clean = z => sane(z) && !z.check && !junk(z.name);
+    // a clean name from the better reading stays; otherwise the first sane name that is recognised
+    let pick = clean(x) && (key(x) !== key(y) || !nameOk(y)) ? x
+      : [x, y].find(z => sane(z) && nameOk(z)) || [x, y].find(z => sane(z) && known(z)) || [x, y].find(sane) || x;
+    if (nameOk(x) && nameOk(y) && key(x) === key(y) && sane(y) && junk(y.name) < junk(x.name)) pick = y; // the cleaner spelling
+    const r = { ...pick }, other = pick === x ? y : x;
+    if (!known(r)) {
+      // neither reading got the name: guess it from either reading's name and %DV
+      guess: for (const nm of [x.name, y.name]) for (const d of [x.dv, y.dv]) {
+        const g = guessNutrient({ ...r, name: nm, dv: d });
+        if (!g) continue;
+        const cut = nm.search(/[(\[]/);
+        r.name = (g.shown + (cut >= 0 && cleanForm(nm.slice(cut)) ? ' ' + nm.slice(cut) : '')).trim(); r.dv = d; delete r.fix;
+        r.check = `The name was hard to read (“${nm.length > 40 ? nm.slice(0, 38) + '…' : nm}”), so this is a best guess. Please check.`;
+        break guess;
+      }
+    }
+    const fits = d => typeof d === 'number' && dvFits({ ...r, dv: d }, key(r));
+    // an amount "fixed" to match a misread %DV, while the other reading has the amount as printed with a %DV that fits
+    if (r.orig != null && other.amount === r.orig && typeof other.dv === 'number' && dvFits({ ...r, amount: r.orig, dv: other.dv }, key(r))) {
+      r.amount = r.orig; r.dv = other.dv; delete r.orig; delete r.check; delete r.fix;
+    }
+    if (r.orig == null && /% DV/.test(r.check || '') && !/name was hard/.test(r.check || '')) { delete r.check; delete r.fix; }
+    if (!fits(r.dv) && fits(other.dv)) r.dv = other.dv;
+    else if (r.dv == null && other.dv != null) r.dv = other.dv;
+    if (!r.check) { const c = dvCheck(r); if (c) Object.assign(r, c); }
+    return r;
+  };
+  for (let i = 0, j = 0; i < n || j < m;) {
+    if (i < n && j < m && same(A[i], B[j])) { out.push(both(A[i], B[j])); i++; j++; }
+    else if (j >= m || (i < n && L[i + 1][j] >= L[i][j + 1])) out.push({ ...A[i++] });
+    else {
+      const y = B[j++];
+      if (isKnown(key(y)) && !out.some(x => key(x) === key(y)) && !A.slice(i).some(x => key(x) === key(y))) out.push({ ...y });
+    }
+  }
+  const r = { ...P, ingredients: out };
+  for (const k of ['servingsPerContainer', 'stock']) if (r[k] == null && Q[k] != null) r[k] = Q[k];
+  if (!P.servingsPerContainer && Q.servingsPerContainer) { r.servingSize = Q.servingSize; r.form = Q.form; }
+  r.name = guessName(out);
+  return r;
 }
 
 function parseLines(lines, start) {
@@ -466,6 +559,7 @@ function parseLines(lines, start) {
     if (!isFinite(amount) || amount <= 0) return null;
     let unit = normUnit(amt.unit);
     if (/^grams?$/i.test(amt.unit)) unit = 'g';
+    const unitGuess = unit === 'mg' && !CLEAN_UNIT.test(String(amt.unit).trim());
     let dv = null;
     const tail = String(rest || '');
     const r = tail.replace(/\([^)]*\)/g, ' ');
@@ -473,6 +567,7 @@ function parseLines(lines, start) {
     if (dm) dv = /</.test(dm[1]) ? 0.5 : parseFloat(dm[1].replace(/,/g, ''));
     else if (/[*†‡]\s*$/.test(r) || /^\s*[*†‡]/.test(r)) dv = '*';
     const ing = { name, amount, unit, dv };
+    if (unitGuess) ing.unitGuess = true;
     if (parenDelta(tail) > 0) ing.tailOpen = parenDelta(tail);
     ings.push(ing);
     return ing;
@@ -490,12 +585,16 @@ function parseLines(lines, start) {
     if (DV_ONLY_RE.test(trimmed) || MARK_ONLY_RE.test(trimmed)) {
       const dvm = trimmed.match(/(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%/);
       const dv = dvm ? (/</.test(dvm[1]) ? 0.5 : parseFloat(dvm[1].replace(/,/g, ''))) : '*';
-      const target = prevWasAmount && last() && last().dv == null ? last() : ings.find(x => x.dv == null);
+      // several %DV lines in a row are a column of their own (Live Text copies tables by column): fill rows in order
+      const isDv = l => !!l && (DV_ONLY_RE.test(l.trim()) || MARK_ONLY_RE.test(l.trim()));
+      const inColumn = isDv(lines[li + 1]) || (li > start && isDv(lines[li - 1]));
+      const target = prevWasAmount && !inColumn && last() && last().dv == null ? last() : ings.find(x => x.dv == null);
       if (target) target.dv = dv;
       continue;
     }
     // A line may hold several ingredients side by side (two-column panels).
-    const cont = isCont(line);
+    // A text line that closes the previous name's bracket finishes that name: "Calcium Citrate)   4%"
+    const cont = isCont(line) || (!queue.length && lastOpen() && parenDelta(line) < 0 && !findAmount(line));
     let depth = !cont ? 0 : queue.length ? Math.max(0, parenDelta(queue.map(q => q.text).join(' '))) : (lastOpen() ? parenDelta(last().name) : 0);
     let rest = line, handled = false, guard = 0;
     while (rest.trim() && guard++ < 6) {
@@ -542,8 +641,13 @@ function parseLines(lines, start) {
     const qLast = queue[queue.length - 1];
     if (qLast && ((openEnd(qLast.text) && !startsKnown(frag)) || cont)) { qLast.text = joinFrag(qLast.text, frag); continue; }
     if (!queue.length && last() && cont) {
-      if (last().tailOpen > 0) { last().tailOpen += parenDelta(frag); const dm = frag.match(/(\d[\d,]*)\s*%\s*[*†‡]?\s*$/); if (dm && last().dv == null) last().dv = +dm[1].replace(/,/g, ''); continue; }
-      addDetail(last(), frag); continue;
+      // the %DV often sits on a wrapped name's second line: "and Sea Salt)   10%"
+      const dm = frag.match(/(?:^|\s)(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%\s*[*†‡]?\s*$/);
+      if (dm && last().dv == null) last().dv = /</.test(dm[1]) ? 0.5 : parseFloat(dm[1].replace(/,/g, ''));
+      if (last().tailOpen > 0) { last().tailOpen += parenDelta(frag); continue; }
+      const rest = dm ? frag.slice(0, dm.index).trim() : frag;
+      if (rest) addDetail(last(), rest);
+      continue;
     }
     queue.push({ text: frag });
   }
@@ -555,7 +659,10 @@ function parseLines(lines, start) {
   }
   // leftover text (e.g. strains listed under a probiotic blend) describes the last ingredient
   if (queue.length && last()) queue.forEach(x => addDetail(last(), x.text));
-  // tidy names, drop duplicates and junk
+  return ings;
+}
+/* Shared tidy-up for both parsers: names, duplicates, junk, garbled names and units, the %DV cross-check. */
+function finish(ings, ocr) {
   const seen = new Set();
   for (const ing of ings) {
     ing.name = tidyName(ing.name);
@@ -563,6 +670,8 @@ function parseLines(lines, start) {
     const k = (ing.name + '|' + ing.amount + '|' + ing.unit).toLowerCase();
     if (!ing.name || ing.name.length < 2 || seen.has(k) || /^(each|per|amount|size|total|serving)$/i.test(ing.name)) { ing.drop = true; continue; }
     seen.add(k);
+    repairIng(ing, ocr);
+    if (ing.check) continue;
     const chk = dvCheck(ing);
     if (chk) {
       Object.assign(ing, chk);
@@ -574,9 +683,257 @@ function parseLines(lines, start) {
       }
     }
   }
-  return ings.filter(i => !i.drop && canonKey(i.name) !== 'Calories').map(({ drop, tailOpen, ...i }) => i);
+  return ings.filter(i => !i.drop && canonKey(i.name) !== 'Calories').map(({ drop, tailOpen, unitGuess, ...i }) => i);
 }
 
+/* --------------------------------------------- reading repair (camera text and Live Text) */
+// Words printed on supplement labels. Camera text is spell-checked against them: a word one or two letters
+// away from exactly one of these is corrected ("Chioride" -> "Chloride", "Magnesiun" -> "Magnesium").
+const VOCAB = new Set(`vitamin vitamins niacin niacinamide nicotinamide nicotinic thiamin thiamine riboflavin pantothenic pantothenate
+biotin folate folic choline inositol calcium iron phosphorus iodine iodide magnesium zinc selenium copper manganese chromium
+molybdenum chloride sodium potassium boron silicon silica vanadium nickel fluoride lithium strontium carnitine glutathione glycine
+taurine creatine collagen melatonin theanine tyrosine glutamine arginine citrulline lysine cysteine acetyl quercetin resveratrol
+berberine curcumin curcuminoids turmeric ashwagandha rhodiola ginseng ginkgo echinacea elderberry pomegranate beetroot spirulina
+chlorella lutein zeaxanthin lycopene astaxanthin carotene carotenoids bioflavonoids hesperidin rutin probiotic probiotics
+lactobacillus bifidobacterium enzymes bromelain papain protease amylase lipase lactase omega krill flaxseed borage primrose
+ascorbate ascorbic ascorbyl palmitate cholecalciferol ergocalciferol menaquinone phylloquinone retinyl retinol acetate tocopherol
+tocopheryl tocopherols succinate mononitrate hydrochloride pyridoxine pyridoxal phosphate cyanocobalamin methylcobalamin
+adenosylcobalamin hydroxocobalamin methylfolate methyltetrahydrofolate glucosamine chondroitin citrate citrates carbonate oxide
+glycinate bisglycinate gluconate picolinate sulfate lactate malate aspartate orotate taurate threonate chelate fumarate
+selenomethionine selenite selenate molybdate nicotinate polynicotinate hydroxide bicarbonate dipotassium tricalcium trimagnesium
+monopotassium disodium anhydrous dihydrate himalayan coral hydroxyapatite microcrystalline cellulose stearate dioxide rebaudioside
+stevia erythritol sucralose natural flavor flavors flavoring color colors extract extracts powder powders fruit root leaf seed bark
+flower berry berries juice concentrate standardized providing containing proprietary blend complex formula organic fermented yeast
+supplement facts serving servings size container amount daily value values calories total carbohydrate carbohydrates sugar
+sugars added includes protein saturated cholesterol fiber dietary other ingredients scoop scoops capsule capsules tablet tablets
+softgel softgels gummy gummies packet packets stick sticks grams approx percent based calorie diet established distributed
+manufactured citric beet salt pink sea vegetable vegetarian capsule gelatin hypromellose rice flour magnesium sunflower lecithin
+alpha beta gamma mixed natural acid acids amino black pepper green white red tea mushroom mane lion reishi cordyceps chaga
+maca palmetto milk thistle garlic ginger cinnamon fish cod liver apple cider vinegar cranberry bilberry grape olive coconut
+hemp whey isolate casein oat barley wheat grass alfalfa kelp moringa matcha coffee caffeine cocoa cacao licorice valerian
+chamomile lavender passionflower lemon balm holy basil tulsi saffron fennel peppermint spearmint orange cherry tart blueberry
+raspberry strawberry acai goji noni aloe vera nettle dandelion burdock parsley spinach kale broccoli sprout sprouts tomato
+carrot pumpkin flax chia sesame soy soybean pea bone broth beef chicken marine bovine porcine type hydrolyzed peptides
+enzyme digestive fiber psyllium husk inulin prebiotic culture cultures strain strains plant leaves flowers bulb rhizome
+bran germ oil oils softgels vcaps veggie liquid drops spray chewable chewables effervescent tablet caplet`.split(/\s+/));
+const VOCAB_BY_LEN = new Map();
+for (const w of VOCAB) { if (!VOCAB_BY_LEN.has(w.length)) VOCAB_BY_LEN.set(w.length, []); VOCAB_BY_LEN.get(w.length).push(w); }
+// Levenshtein distance, giving up (returns max + 1) once it can't be <= max.
+export function lev(a, b, max = 99) {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i]; let low = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (cur[j] < low) low = cur[j];
+    }
+    if (low > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+export function fixWord(w) {
+  if (w.includes('@')) {
+    for (const r of ['a', 'e', 'o', 'ne']) { const v = w.replace(/@/g, r); if (VOCAB.has(v.toLowerCase())) return fixWord(v); }
+    return w;
+  }
+  const l = w.toLowerCase();
+  if (VOCAB.has(l) && !/^([A-Z]+|[a-z]+|[A-Z][a-z]+)$/.test(w)) return w[0] + l.slice(1); // "MagneSium"
+  if (l.length < 4 || VOCAB.has(l)) return w;
+  const maxD = l.length >= 9 ? 2 : 1; // stricter for short words: "Pepper" is one letter swap from nothing
+  let best = null, bestD = maxD + 1, tie = false;
+  for (let L = l.length - maxD; L <= l.length + maxD; L++) {
+    for (const v of VOCAB_BY_LEN.get(L) || []) {
+      const d = lev(l, v, maxD);
+      if (d < bestD) { bestD = d; best = v; tie = false; } else if (d === bestD && v !== best) tie = true;
+    }
+  }
+  if (!best && l.length >= 8) {
+    // the start of a long word is often lost at the panel's edge: "LGhsathione" ends like "glutathione"
+    const end = l.slice(-6), hits = [];
+    for (let L = l.length - 2; L <= l.length + 2; L++) for (const v of VOCAB_BY_LEN.get(L) || []) if (v.endsWith(end)) hits.push(v);
+    if (hits.length === 1) best = hits[0], tie = false;
+  }
+  if (!best || tie) return w;
+  return w === w.toUpperCase() ? best.toUpperCase() : /^[A-Z]/.test(w) ? best[0].toUpperCase() + best.slice(1) : best;
+}
+// A word the camera split in two ("Calcium-D-Pantc henate", "C Icium"): join the halves when together they are
+// one or two letters from exactly one label word, and neither half is a word by itself.
+function joinSplit(s) {
+  return s.replace(/\b([A-Za-z]{1,8})[:.;'’]? ([a-z][A-Za-z]{1,9}|I[a-z]{2,9})\b/g, (m, a, b) => {
+    if (VOCAB.has(a.toLowerCase()) || VOCAB.has(b.toLowerCase()) || /^(as|of|or|and|from|with|in)$/i.test(a)) return m;
+    const j = (a + b).toLowerCase();
+    if (j.length < 5) return m;
+    let best = null, bestD = 3, tie = false;
+    for (let L = j.length - 2; L <= j.length + 2; L++) for (const v of VOCAB_BY_LEN.get(L) || []) {
+      if (v.length < 7) continue;
+      const d = lev(j, v, 2);
+      if (d < bestD) { bestD = d; best = v; tie = false; } else if (d === bestD && v !== best) tie = true;
+    }
+    return best && !tie ? (/^[A-Z]/.test(a) ? best[0].toUpperCase() + best.slice(1) : best) : m;
+  });
+}
+export const fixWords = s => joinSplit(String(s || '')).replace(/[A-Za-z@]{4,}/g, w => (/^@|@$/.test(w) ? w : fixWord(w)));
+
+// Label-style names for nutrient keys, and what each looks like in print.
+const SHOWN = { 'Niacin (B3)': 'Niacin', 'Pantothenic acid (B5)': 'Pantothenic Acid', 'Thiamin (B1)': 'Thiamin', 'Riboflavin (B2)': 'Riboflavin', 'Biotin (B7)': 'Biotin', 'Folate (B9)': 'Folate' };
+const PRINTED = [
+  ['Vitamin A', 'vitamin a'], ['Vitamin C', 'vitamin c'], ['Vitamin D', 'vitamin d3'], ['Vitamin D', 'vitamin d'], ['Vitamin E', 'vitamin e'],
+  ['Vitamin K', 'vitamin k2'], ['Vitamin K', 'vitamin k'], ['Thiamin (B1)', 'thiamin'], ['Thiamin (B1)', 'vitamin b1'], ['Riboflavin (B2)', 'riboflavin'],
+  ['Riboflavin (B2)', 'vitamin b2'], ['Niacin (B3)', 'niacin'], ['Niacin (B3)', 'vitamin b3'], ['Pantothenic acid (B5)', 'pantothenic acid'],
+  ['Pantothenic acid (B5)', 'vitamin b5'], ['Vitamin B6', 'vitamin b6'], ['Biotin (B7)', 'biotin'], ['Folate (B9)', 'folate'], ['Folate (B9)', 'folic acid'],
+  ['Vitamin B12', 'vitamin b12'], ['Choline', 'choline'], ['Calcium', 'calcium'], ['Iron', 'iron'], ['Phosphorus', 'phosphorus'], ['Iodine', 'iodine'],
+  ['Magnesium', 'magnesium'], ['Zinc', 'zinc'], ['Selenium', 'selenium'], ['Copper', 'copper'], ['Manganese', 'manganese'], ['Chromium', 'chromium'],
+  ['Molybdenum', 'molybdenum'], ['Chloride', 'chloride'], ['Sodium', 'sodium'], ['Potassium', 'potassium'],
+];
+// Words in the "(as ...)" part that point to a nutrient.
+const FORM_HINTS = [
+  [/ascorb/, 'Vitamin C'], [/pyridox/, 'Vitamin B6'], [/cobalamin/, 'Vitamin B12'], [/niacinamide|nicotin/, 'Niacin (B3)'], [/pantothen/, 'Pantothenic acid (B5)'],
+  [/thiamin/, 'Thiamin (B1)'], [/riboflavin/, 'Riboflavin (B2)'], [/folate|folic|mthf/, 'Folate (B9)'], [/biotin/, 'Biotin (B7)'], [/calciferol/, 'Vitamin D'],
+  [/retin|carotene/, 'Vitamin A'], [/tocopher/, 'Vitamin E'], [/menaquinone|phylloquinone/, 'Vitamin K'], [/calcium/, 'Calcium'], [/magnesium/, 'Magnesium'],
+  [/zinc/, 'Zinc'], [/potassium/, 'Potassium'], [/sodium/, 'Sodium'], [/manganese/, 'Manganese'], [/copper|cupric/, 'Copper'], [/selen/, 'Selenium'],
+  [/chromium/, 'Chromium'], [/molybd/, 'Molybdenum'], [/iodide|iodine|kelp/, 'Iodine'], [/ferr(ous|ic)|\biron\b/, 'Iron'], [/chloride/, 'Chloride'],
+];
+const ALIAS_KEYS = new Set(ALIASES.map(a => a[1]));
+const isKnown = key => ALIAS_KEYS.has(key) || !!NUTRIENTS[key];
+const dvFits = (ing, key, unit = ing.unit) => {
+  const r = NUTRIENTS[key];
+  if (!r || !r.dv || typeof ing.dv !== 'number' || ing.dv < 1) return false;
+  const c = toCanon(ing.amount, unit, key, '');
+  if (c.fam !== 'mass') return false;
+  const pct = c.v / (r.dv * MASS[r.unit]) * 100, close = p => Math.abs(p - ing.dv) <= Math.max(2, ing.dv * 0.12);
+  if (close(pct)) return true;
+  if (r.old) { const oc = toCanon(r.old[0], r.old[1], key, ''); if (oc.v && close(c.v / oc.v * 100)) return true; }
+  return false;
+};
+// How much a garbled name looks like a printed one. OCR often loses the left edge, so compare endings too.
+function nameLike(base, printed) {
+  const a = base.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (a.length < 2) return 0;
+  let best = 1 - lev(a, printed, 99) / Math.max(a.length, printed.length);
+  if (a.length < printed.length) {
+    const tail = printed.slice(-a.length), s = (1 - lev(a, tail, 99) / a.length) * Math.min(1, a.length / 7);
+    if (s > best) best = s;
+  }
+  // a matching vitamin designator ("B12", "B6", "C") is strong evidence on its own
+  const des = printed.match(/^vitamin ([a-z]\d{0,2})$/), aDes = a.match(/(?:^|\s)([abcdek]\d{0,2})$/);
+  if (des && aDes && des[1] === aDes[1] && /[a-z]{2,}/.test(a.slice(0, -aDes[1].length))) best = Math.max(best, 0.75);
+  return Math.max(0, best);
+}
+/* A name the camera garbled ("Yramin BS (as Pyridoxine HCl)", "Rossum (as Potassium Chloride"): work out the nutrient
+   from what's left of the name, the "(as ...)" text and the label's own %DV. Returns { key, why } or null. */
+export function guessNutrient(ing) {
+  const name = String(ing.name || '');
+  const cut = name.search(/[(\[]|\s(as|from)\s/i);
+  const base = (cut >= 0 ? name.slice(0, cut) : name).replace(/[^A-Za-z0-9 ]/g, ' ').trim();
+  const form = cut >= 0 ? name.slice(cut).toLowerCase() : '';
+  const score = new Map();
+  const add = (k, v) => score.set(k, (score.get(k) || 0) + v);
+  const nameBest = new Map();
+  for (const [k, p] of PRINTED) { const v = nameLike(base, p); if (v > (nameBest.get(k) || 0)) nameBest.set(k, v); }
+  for (const [k, v] of nameBest) if (v > 0.45) add(k, 2 * v, 'name');
+  let first = true;
+  for (const m of form.matchAll(/[a-z][a-z\-]+/g)) {
+    for (const [re, k] of FORM_HINTS) if (re.test(m[0])) { add(k, first ? 1.2 : 0.5); first = false; }
+  }
+  if (typeof ing.dv === 'number') for (const k of new Set(PRINTED.map(p => p[0]))) if (dvFits(ing, k)) add(k, 1.5);
+  const ranked = [...score].sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) return null;
+  const [k, s] = ranked[0], second = ranked[1] ? ranked[1][1] : 0;
+  if (s < 1.4 || s - second < 0.35) return null;
+  return { key: k, shown: SHOWN[k] || k };
+}
+// Unit "m" + smudge: milligrams unless the nutrient is measured in micrograms (or the %DV says so).
+function settleUnit(ing, key) {
+  const r = NUTRIENTS[key];
+  if (!r) return;
+  const mcg = /mcg/.test(r.unit) ? r.unit : null;
+  if (mcg && (typeof ing.dv !== 'number' || dvFits(ing, key, mcg) || !dvFits(ing, key, 'mg'))) {
+    ing.unit = mcg === 'mcg RAE' || mcg === 'mcg DFE' ? mcg : 'mcg';
+  }
+}
+// "(as Sodium Chloride)" reads like words; "(asSodiumChioride ~~ 77)" doesn't, so a guessed name leaves it out.
+const cleanForm = f => /^[(\[](as|from|providing)\s+[A-Za-z]/i.test(f) && !/[~_=|<>{}\\]/.test(f);
+/* After parsing: correct camera-garbled words, recognise garbled nutrient names, settle smudged units. */
+function repairIng(ing, ocr) {
+  if (ocr) {
+    ing.name = fixWords(ing.name)
+      .replace(/^[^\p{L}\p{N}(]+/u, '')                              // "© Vitamin B12"
+      .replace(/^(?:[\d|!{}\[\]\\\/]{1,2}\s+)+(?=[A-Z])/, '')   // "1 Vitamin B12": a bit of the border
+      .replace(/\)(?:\s+(?:[^\s()]{1,2}|[^\s()]*[^A-Za-z\s()][^\s()]*)){1,3}$/, ')') // "...Citrate) ES, a": smudges after the name
+      .split(' ').filter(w => !/^([^\p{L}\p{N}()])\1*$|^([A-Za-z0-9])\2+\)?$/u.test(w) || /^(i{2,3}|x{2,3})\)?$/i.test(w)).join(' ') // "~~", "TTT", "77"
+      .replace(/\s+\)/g, ')');
+  }
+  let key = canonKey(ing.name, ing.unit);
+  if (!isKnown(key)) {
+    const g = guessNutrient(ing);
+    if (g) {
+      const orig = ing.name, cut = orig.search(/[(\[]/), form = cut >= 0 && cleanForm(orig.slice(cut)) ? orig.slice(cut) : '';
+      ing.name = (g.shown + (form ? ' ' + form : '')).trim();
+      key = g.key;
+      ing.check = `The name was hard to read (“${orig.length > 40 ? orig.slice(0, 38) + '…' : orig}”), so this is a best guess. Please check.`;
+    } else if (ocr && /[\]\[|"~_=<>{}\\]|^\W*\S{1,2}\s|\d[a-z]|[a-z]\d(?!\d*\b)/i.test(ing.name.replace(/\([^)]*\)/g, ''))) {
+      ing.check = 'The name was hard to read. Please check it against the label.';
+    }
+  }
+  if (ing.unitGuess) { settleUnit(ing, key); delete ing.unitGuess; }
+}
+
+/* Text copied column by column (Live Text does this with tables): names in order, then the amounts (or the numbers,
+   then the units), then the %DV values. Rows printed whole ("Niacin 10 mg 63%") are kept as they are. */
+const AMT_LINE = new RegExp(`^\\W{0,2}${NUM}\\s*${UNIT}(?![a-z0-9])\\s*(?:(<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%|([*†‡]))?\\W{0,3}$`, 'i');
+const NUM_LINE = new RegExp(`^\\W{0,2}${NUM}\\W{0,2}$`);
+const UNIT_LINE = new RegExp(`^\\W{0,2}${UNIT}\\W{0,2}$`, 'i');
+const COL_HDR = /^\W*(%\s*)?(daily\s*value|dv)\b|^\W*amount\s*per\b|^\W*per\s*serving\W*$/i;
+function parseColumns(lines, start) {
+  const names = [], amts = [], whole = [];
+  let lastAmt = null, n = 0;
+  const dvOf = s => { const m = s.match(/(<\s*1|\d[\d,]*(?:\.\d+)?)\s*%/); return m ? (/</.test(m[1]) ? 0.5 : parseFloat(m[1].replace(/,/g, ''))) : /[*†‡]/.test(s) ? '*' : null; };
+  const looseDv = [];
+  const isDv = l => !!l && (DV_ONLY_RE.test(l.trim()) || MARK_ONLY_RE.test(l.trim()));
+  for (let i = start; i < lines.length; i++) {
+    const s = lines[i].trim();
+    if (!s) continue;
+    if (END_RE.test(s)) { if (amts.length || whole.length) break; continue; }
+    if (SKIP_RE.test(s) || COL_HDR.test(s)) { lastAmt = null; continue; }
+    let m;
+    if ((m = s.match(AMT_LINE))) {
+      lastAmt = { num: m[1], unit: m[2], dv: m[3] != null ? dvOf(m[3] + '%') : m[4] ? '*' : null, at: n++ };
+      amts.push(lastAmt); continue;
+    }
+    if (NUM_LINE.test(s) && !/%/.test(s)) { lastAmt = { num: s.match(new RegExp(NUM))[1], unit: null, dv: null, at: n++ }; amts.push(lastAmt); continue; }
+    if (UNIT_LINE.test(s)) { const a = amts.find(x => !x.unit); if (a) { a.unit = s.match(UNIT_LINE)[1]; lastAmt = a; } continue; }
+    if (DV_ONLY_RE.test(s) || MARK_ONLY_RE.test(s)) {
+      const dv = dvOf(s);
+      // one %DV right after its amount belongs to it; a run of them is the %DV column, in row order
+      if (lastAmt && lastAmt.dv == null && !isDv(lines[i + 1]) && !isDv(lines[i - 1])) lastAmt.dv = dv; else looseDv.push(dv);
+      continue;
+    }
+    lastAmt = null;
+    if (findAmount(s)) { whole.push({ line: s, at: n++ }); continue; }
+    const f = cleanFrag(s);
+    if (!looksName(f)) continue;
+    const prev = names[names.length - 1];
+    if (prev && !prev.closed && (openEnd(prev.text) || isCont(f))) prev.text = joinFrag(prev.text, f);
+    else { if (prev) prev.closed = true; names.push({ text: f, at: n++ }); }
+  }
+  const sized = amts.filter(a => a.unit);
+  if (sized.length < 2 || names.length < 2) return null; // not a column layout
+  // %DV values listed on their own, in order
+  if (looseDv.length) { const open = sized.filter(a => a.dv == null); if (looseDv.length === open.length) open.forEach((a, i) => { a.dv = looseDv[i]; }); }
+  const ings = [];
+  const take = Math.min(names.length, sized.length);
+  for (let i = 0; i < take; i++) {
+    const a = sized[i], unit = normUnit(a.unit), amount = parseFloat(String(a.num).replace(/,/g, ''));
+    if (!(amount > 0)) continue;
+    const ing = { name: names[i].text, amount, unit: /^grams?$/i.test(a.unit) ? 'g' : unit, dv: a.dv };
+    if (unit === 'mg' && !CLEAN_UNIT.test(String(a.unit).trim())) ing.unitGuess = true;
+    ings.push({ ing, at: names[i].at });
+  }
+  for (const w of whole) { const r = parseLines([w.line], 0); for (const ing of r) ings.push({ ing, at: w.at }); }
+  return ings.sort((a, b) => a.at - b.at).map(x => x.ing);
+}
 function tidyName(n) {
   n = cleanFrag(n).replace(/\s+([),\]])/g, '$1').replace(/([(\[])\s+/g, '$1');
   // balance a dangling "(" left by OCR
@@ -605,7 +962,7 @@ export function dvCheck(ing) {
   }
   // Suggest a fix when a decimal point or digit was probably lost
   const expected = ing.dv / 100 * r.dv * MASS[r.unit]; // base units
-  for (const f of [10, 100, 1000, 0.1, 0.01, 0.001]) {
+  for (const f of ing.dv >= 10 ? [10, 100, 1000, 0.1, 0.01, 0.001] : []) {
     if (close(c.v / f / (r.dv * MASS[r.unit]) * 100)) {
       return { check: `Label says ${fmtNum(ing.dv)}% DV, which matches ${fmtNum(ing.amount / f)} ${ing.unit}`, fix: +(ing.amount / f).toPrecision(6) };
     }
