@@ -3,6 +3,23 @@ import * as C from './core.js';
 import * as store from './store.js';
 import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox, promptBox, barChart, sparkline } from './ui.js';
 
+/* This file's version. It must match core.js (and every ?v= in index.html, and VERSION in sw.js). If the browser
+   handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
+   offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
+   still doesn't match, index.html shows "Reload Supps". */
+const BUILD = '2.3.2';
+async function repairInstall() {
+  try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
+  try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
+  location.reload();
+}
+if (C.APP_VERSION !== BUILD) {
+  let last = 0;
+  try { last = +sessionStorage.getItem('supps.repairAt') || 0; sessionStorage.setItem('supps.repairAt', Date.now()); } catch (e) {}
+  if (Date.now() - last > 60e3) repairInstall();
+  throw new Error(`Supps ${BUILD} was given files from version ${C.APP_VERSION || 'older'}; reloading fresh`);
+}
+
 const { fmtNum, plural, dayKey, DAY, NUTRIENTS, formWord } = C;
 let S = store.load();
 let tab = 'log', qty = {}, logWhen = null, search = '', statDays = 30, activeRoutine = null;
@@ -50,21 +67,23 @@ function render() {
   ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps })[tab]();
   // which version is running, and a way to get the latest one now
   if (tab === 'log' || tab === 'supps') {
-    $('#view').insertAdjacentHTML('beforeend', `<p class="ver tiny muted">Supps ${esc(C.APP_VERSION)} · <button class="link" data-upd>Check for updates</button></p>`);
+    $('#view').insertAdjacentHTML('beforeend', `<p class="ver tiny muted">Supps ${esc(BUILD)} · <button class="link" data-upd>Check for updates</button></p>`);
     $('#view [data-upd]').onclick = checkForUpdate;
   }
 }
-/* Ask the server for a newer version now. A new version downloads, then applies itself (see the service worker
-   code at the end); with none, say so. */
+/* Ask the server for a newer version now. A new version downloads, then applies itself and reloads (see the
+   service worker code at the end); with none, say so. */
+let wantUpdate = false;
 async function checkForUpdate() {
   try {
     const reg = 'serviceWorker' in navigator && await navigator.serviceWorker.getRegistration();
     if (!reg) { location.reload(); return; }
+    wantUpdate = true;
     if (reg.waiting) { toast('Updating to the latest version…', null, null, 3000); reg.waiting.postMessage('skipWaiting'); return; }
     toast('Checking for updates…', null, null, 8000);
     await reg.update();
     if (reg.installing || reg.waiting) toast('Downloading the latest version…', null, null, 8000);
-    else toast(`Supps ${C.APP_VERSION} is the latest version.`);
+    else toast(`Supps ${BUILD} is the latest version.`);
   } catch (e) { toast('Couldn’t check for updates. Check your connection, then try again.'); }
 }
 function go(t) { tab = t; $('#view').scrollTop = 0; render(); }
@@ -1156,12 +1175,12 @@ store.persist();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   const hadController = !!navigator.serviceWorker.controller;
   let reloading = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloading) { reloading = true; location.reload(); } });
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if ((hadController || wantUpdate) && !reloading) { reloading = true; location.reload(); } });
   navigator.serviceWorker.register('sw.js').then(reg => {
     // A new version waits until the app is idle (nothing half-done), then applies itself.
     const busy = () => sheetOpen() || Object.values(qty).some(v => v > 0) || document.getElementById('dialog-wrap');
     const apply = () => { if (reg.waiting && !busy()) reg.waiting.postMessage('skipWaiting'); };
-    const offer = () => { if (hadController && !busy()) { toast('Updating to the latest version…', null, null, 3000); setTimeout(apply, 1200); } };
+    const offer = () => { if ((hadController || wantUpdate) && !busy()) { toast('Updating to the latest version…', null, null, 3000); setTimeout(apply, 1200); } };
     if (reg.waiting) offer();
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;

@@ -5,12 +5,23 @@ import fs from 'fs';
 import { APP_VERSION } from '../docs/js/core.js';
 import { ReadError, describe } from '../docs/js/ocr.js';
 
-test('service worker VERSION matches APP_VERSION in core.js (else updates never install)', () => {
-  const sw = fs.readFileSync(new URL('../docs/sw.js', import.meta.url), 'utf8');
-  assert.equal(sw.match(/const VERSION = '([^']+)'/)[1], APP_VERSION);
-  // the install step looks for exactly this text in core.js
-  const core = fs.readFileSync(new URL('../docs/js/core.js', import.meta.url), 'utf8');
-  assert.ok(core.includes(`APP_VERSION = '${APP_VERSION}'`));
+test('one version everywhere: sw.js, core.js, app.js and every ?v= in index.html (else updates never install)', () => {
+  const read = f => fs.readFileSync(new URL('../docs/' + f, import.meta.url), 'utf8');
+  const V = read('sw.js').match(/const VERSION = '([^']+)'/)[1];
+  assert.equal(V, APP_VERSION);
+  // the install step looks for exactly these texts
+  assert.ok(read('js/core.js').includes(`APP_VERSION = '${V}'`));
+  assert.ok(read('js/app.js').includes(`const BUILD = '${V}'`));
+  const html = read('index.html');
+  const vs = html.match(/\?v=[\w.]+/g) || [];
+  assert.ok(vs.length >= 10, 'versioned addresses in index.html');
+  assert.deepEqual([...new Set(vs)], ['?v=' + V]);
+  // every app module gets a versioned address through the import map, which comes before any module loads
+  const map = JSON.parse(html.match(/<script type="importmap">([\s\S]*?)<\/script>/)[1]).imports;
+  for (const f of fs.readdirSync(new URL('../docs/js/', import.meta.url)).filter(f => f.endsWith('.js'))) assert.equal(map['./js/' + f], `./js/${f}?v=${V}`, f);
+  assert.ok(html.includes(`<script type="module" src="js/app.js?v=${V}">`));
+  assert.ok(html.indexOf('type="importmap"') < html.indexOf('rel="modulepreload"'));
+  assert.ok(html.indexOf('type="importmap"') < html.indexOf('type="module"'));
 });
 
 test('every file the service worker installs exists', () => {

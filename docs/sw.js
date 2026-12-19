@@ -1,6 +1,7 @@
 /* Offline support. The app shell is cached per version; the label reader (ocr/) is cached on first use.
-   Keep VERSION equal to APP_VERSION in js/core.js: an update installs only when the files it downloaded say so. */
-const VERSION = '2.3.1';
+   Keep VERSION equal to APP_VERSION in js/core.js, BUILD in js/app.js and every ?v= in index.html: an update
+   installs only when the files it downloaded say so. */
+const VERSION = '2.3.2';
 const SHELL_CACHE = 'supps-shell-' + VERSION;
 const OCR_CACHE = 'supps-ocr-7.0.0';
 const SHELL = [
@@ -21,8 +22,11 @@ self.addEventListener('install', e => {
       // Stored under the plain URL as a fresh Response, so it keeps no trace of the ?v= address.
       return [u, new Response(await res.blob(), { headers: { 'Content-Type': res.headers.get('Content-Type') || '' } })];
     }));
-    const core = await got.find(([u]) => u === 'js/core.js')[1].clone().text();
-    if (!core.includes(`APP_VERSION = '${VERSION}'`)) throw new Error('js/core.js is from another version');
+    const text = u => got.find(([f]) => f === u)[1].clone().text();
+    if (!(await text('js/core.js')).includes(`APP_VERSION = '${VERSION}'`)) throw new Error('js/core.js is from another version');
+    if (!(await text('js/app.js')).includes(`BUILD = '${VERSION}'`)) throw new Error('js/app.js is from another version');
+    const vs = (await text('index.html')).match(/\?v=[\w.]+/g) || [];
+    if (!vs.length || vs.some(v => v !== '?v=' + VERSION)) throw new Error('index.html is from another version');
     const c = await caches.open(SHELL_CACHE);
     await Promise.all(got.map(([u, res]) => c.put(u, res)));
   })());
@@ -46,7 +50,7 @@ self.addEventListener('fetch', e => {
   const path = url.pathname.slice(scope.pathname.length);
 
   if (req.mode === 'navigate') {
-    e.respondWith(caches.match('index.html', { cacheName: SHELL_CACHE }).then(r => r || fetch(req)));
+    e.respondWith(caches.open(SHELL_CACHE).then(c => c.match('index.html')).then(r => r || fetch(req)));
     return;
   }
   if (path.startsWith('ocr/')) {
@@ -59,5 +63,6 @@ self.addEventListener('fetch', e => {
     }));
     return;
   }
-  e.respondWith(caches.match(req, { ignoreSearch: true }).then(r => r || fetch(req)));
+  // App files come only from this version's own cache (never from another version's), whatever ?v= they carry.
+  e.respondWith(caches.open(SHELL_CACHE).then(c => c.match(req, { ignoreSearch: true })).then(r => r || fetch(req)));
 });

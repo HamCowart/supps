@@ -15,10 +15,23 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
-<link rel="stylesheet" href="css/app.css">
-<link rel="modulepreload" href="js/core.js">
-<link rel="modulepreload" href="js/ui.js">
-<link rel="modulepreload" href="js/store.js">
+<link rel="stylesheet" href="css/app.css?v=2.3.2">
+<!-- Every app file is loaded at an address that names its version (?v=), so a new version never reuses an old copy
+     that Safari still holds in memory. Keep all the ?v= values equal to VERSION in sw.js. -->
+<script type="importmap">
+{ "imports": {
+  "./js/app.js": "./js/app.js?v=2.3.2",
+  "./js/core.js": "./js/core.js?v=2.3.2",
+  "./js/ui.js": "./js/ui.js?v=2.3.2",
+  "./js/store.js": "./js/store.js?v=2.3.2",
+  "./js/ocr.js": "./js/ocr.js?v=2.3.2",
+  "./js/prep.js": "./js/prep.js?v=2.3.2",
+  "./js/pdf.js": "./js/pdf.js?v=2.3.2"
+} }
+</script>
+<link rel="modulepreload" href="js/core.js?v=2.3.2">
+<link rel="modulepreload" href="js/ui.js?v=2.3.2">
+<link rel="modulepreload" href="js/store.js?v=2.3.2">
 </head>
 <body>
 <div id="app">
@@ -48,13 +61,28 @@
 <input type="file" id="f-cam" accept="image/*" capture="environment" hidden>
 <input type="file" id="f-lib" accept="image/*" hidden>
 <input type="file" id="f-json" accept="application/json,.json,text/plain" hidden>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=2.3.2"></script>
 <script>
-  // If the app can't start (very old iOS or a load error), say so instead of a blank screen.
+  // If the app can't start (very old iOS, a load error, or files from two versions), say so and offer a clean reload:
+  // it removes the app's offline copy (never your data) and loads it fresh.
   setTimeout(function () {
     if (window.__supps) return;
     var b = document.getElementById('boot');
-    if (b) b.innerHTML = 'Supps couldn’t start.<br><small>It needs iOS 15 or newer. Try closing and reopening it.</small>';
+    if (!b) return;
+    b.innerHTML = 'Supps couldn’t start.<br><br><button type="button" class="btn" id="boot-fix">Reload Supps</button>' +
+      '<br><br><small>Your data stays on this phone. Supps needs iOS 15 or newer.</small>';
+    document.getElementById('boot-fix').onclick = function () {
+      var jobs = [], go = function () { location.reload(); };
+      try {
+        if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) {
+          return Promise.all(rs.map(function (r) { return r.unregister(); }));
+        }));
+        if (window.caches) jobs.push(caches.keys().then(function (ks) {
+          return Promise.all(ks.filter(function (k) { return k.indexOf('supps-shell-') === 0; }).map(function (k) { return caches.delete(k); }));
+        }));
+      } catch (e) {}
+      Promise.all(jobs).then(go, go);
+    };
   }, 6000);
 </script>
 </body>
