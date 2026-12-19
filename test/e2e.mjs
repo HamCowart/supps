@@ -33,6 +33,14 @@ page.on('download', d => downloads.push(d));
 
 await page.goto(BASE);
 await step('boot (empty state)', async () => { await page.waitForSelector('#e-demo', { timeout: 8000 }); await shot(page, '01-empty'); });
+await step('version shows on Today; Check for updates says it is the latest', async () => {
+  const v = await page.evaluate(() => window.__supps.C.APP_VERSION);
+  const t = await page.locator('#view .ver').innerText();
+  if (!t.includes('Supps ' + v)) throw new Error(t);
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await tap('#view [data-upd]');
+  await page.waitForFunction(() => /is the latest version/.test((document.querySelector('#toast') || {}).textContent || ''), null, { timeout: 15000 });
+});
 await step('sample data', async () => { await tap('#e-demo'); await page.waitForSelector('#ql .row'); await page.waitForSelector('#dm-rm'); await page.waitForTimeout(400); await shot(page, '02-today'); });
 await step('select by tapping name and +', async () => {
   const rows = page.locator('#ql .row');

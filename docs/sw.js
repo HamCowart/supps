@@ -1,6 +1,6 @@
 /* Offline support. The app shell is cached per version; the label reader (ocr/) is cached on first use.
    Keep VERSION equal to APP_VERSION in js/core.js: an update installs only when the files it downloaded say so. */
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const SHELL_CACHE = 'supps-shell-' + VERSION;
 const OCR_CACHE = 'supps-ocr-7.0.0';
 const SHELL = [

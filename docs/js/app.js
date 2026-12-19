@@ -48,6 +48,24 @@ function render() {
   $$('#tabs button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
   $('#dock').hidden = true;
   ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps })[tab]();
+  // which version is running, and a way to get the latest one now
+  if (tab === 'log' || tab === 'supps') {
+    $('#view').insertAdjacentHTML('beforeend', `<p class="ver tiny muted">Supps ${esc(C.APP_VERSION)} · <button class="link" data-upd>Check for updates</button></p>`);
+    $('#view [data-upd]').onclick = checkForUpdate;
+  }
+}
+/* Ask the server for a newer version now. A new version downloads, then applies itself (see the service worker
+   code at the end); with none, say so. */
+async function checkForUpdate() {
+  try {
+    const reg = 'serviceWorker' in navigator && await navigator.serviceWorker.getRegistration();
+    if (!reg) { location.reload(); return; }
+    if (reg.waiting) { toast('Updating to the latest version…', null, null, 3000); reg.waiting.postMessage('skipWaiting'); return; }
+    toast('Checking for updates…', null, null, 8000);
+    await reg.update();
+    if (reg.installing || reg.waiting) toast('Downloading the latest version…', null, null, 8000);
+    else toast(`Supps ${C.APP_VERSION} is the latest version.`);
+  } catch (e) { toast('Couldn’t check for updates. Check your connection, then try again.'); }
 }
 function go(t) { tab = t; $('#view').scrollTop = 0; render(); }
 $$('#tabs button').forEach(b => b.onclick = () => { if (tab === b.dataset.tab) $('#view').scrollTo({ top: 0, behavior: 'smooth' }); else go(b.dataset.tab); });
@@ -1143,7 +1161,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.
     // A new version waits until the app is idle (nothing half-done), then applies itself.
     const busy = () => sheetOpen() || Object.values(qty).some(v => v > 0) || document.getElementById('dialog-wrap');
     const apply = () => { if (reg.waiting && !busy()) reg.waiting.postMessage('skipWaiting'); };
-    const offer = () => { if (hadController && !busy()) { toast('Updating to the latest version…', null, null, 1500); setTimeout(apply, 1200); } };
+    const offer = () => { if (hadController && !busy()) { toast('Updating to the latest version…', null, null, 3000); setTimeout(apply, 1200); } };
     if (reg.waiting) offer();
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
