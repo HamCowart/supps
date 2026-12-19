@@ -66,7 +66,7 @@ await step('edit supplement', async () => { await page.locator('#sl .row').first
 await step('add sheet', async () => {
   await tap('#b-add'); await page.waitForSelector('#dialog'); await shot(page, '19a-sample-prompt');
   await page.locator('#dialog [data-i="1"]').tap(); // keep it for now
-  await page.waitForSelector('#a-paste'); await shot(page, '19-add');
+  await page.waitForSelector('#a-text'); await shot(page, '19-add');
 });
 const LABEL = `Supplement Facts
 Serving Size 2 Capsules
@@ -79,7 +79,14 @@ chelate)
 Zinc (as zinc picolinate) 15 mg 136%
 Ashwagandha root extract 300 mg †
 † Daily Value not established.`;
-await step('paste text → review', async () => { await tap('#a-paste'); await page.waitForSelector('#pt'); await page.fill('#pt', LABEL); await shot(page, '20-paste'); await tap('#pr'); await page.waitForSelector('#s-save'); await page.waitForTimeout(300); await shot(page, '21-review'); const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('ingredients ' + n); });
+await step('Scan Text into the box → found → review', async () => {
+  // iPhone's Scan Text inserts the label into the focused box in one go, like this fill
+  await page.locator('#a-text').tap(); await page.fill('#a-text', LABEL);
+  await page.waitForSelector('#a-go:not([disabled])'); await page.locator('#a-text').blur(); await page.waitForTimeout(150); await shot(page, '20-scantext');
+  const f = await page.locator('#a-found').innerText(); if (!/Found 5 ingredients: Vitamin D3, Vitamin K2, Magnesium, Zinc/.test(f)) throw new Error('found: ' + f);
+  await tap('#a-go'); await page.waitForSelector('#s-save'); await page.waitForTimeout(300); await shot(page, '21-review');
+  const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('ingredients ' + n);
+});
 await step('save pasted supplement', async () => { await tap('#s-save'); await page.waitForTimeout(300); const s = await page.evaluate(() => window.__supps.S.supps.at(-1)); if (!s || s.ingredients.length !== 5 || s.servingSize !== 2) throw new Error(JSON.stringify(s)); console.log('     saved as', s.name, s.ingredients.map(i => `${i.name}=${i.amount}${i.unit}`).join('; ')); });
 await step('edit and delete an entry from Today', async () => {
   await tap('#tabs [data-tab=log]'); await page.waitForSelector('#tl [data-log]');

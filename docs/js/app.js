@@ -7,7 +7,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.3.2';
+const BUILD = '2.4.0';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -624,17 +624,53 @@ async function openAdd() {
     if (!v) return;
     if (v === 'rm') await removeSample(true);
   }
-  import('./ocr.js').then(m => m.prewarm()).catch(() => {});
   sheet('Add supplement', `
-    <div class="scan">
-      <button class="tile main wide" id="a-scan"><span class="ic">${ic('camera')}</span><span class="tt"><b>Scan label</b><span>Two photos: the front of the bottle, then the Supplement Facts</span></span></button>
-      <button class="tile" id="a-paste"><span class="ic">${ic('paste')}</span><b>Paste text</b><span>Most accurate: use iPhone Live Text</span></button>
-      <button class="tile" id="a-man"><span class="ic">${ic('edit')}</span><b>Type it in</b><span>Enter the label by hand</span></button>
+    <div class="card st">
+      <b class="st-h">Read the label with your iPhone camera</b>
+      <ol class="st-steps">
+        <li>Tap the box below, then tap it <b>again</b> to open the menu.</li>
+        <li>Tap <b>AutoFill</b>, then <b>Scan Text</b>. (If you see <b>Scan Text</b> right away, tap that.)</li>
+        <li>Point the camera at the <b>Supplement Facts</b>. When the text is highlighted, tap <b>Insert</b>.</li>
+      </ol>
+      <textarea class="in st-box" id="a-text" rows="5" placeholder="Tap here, tap again, then AutoFill › Scan Text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Supplement Facts text"></textarea>
+      <div class="st-found tiny" id="a-found" aria-live="polite"></div>
+      <button class="btn" id="a-go" disabled>Continue</button>
+    </div>
+    <p class="tiny muted" style="margin:4px 2px 8px">Other ways</p>
+    <div class="scan three">
+      <button class="tile" id="a-paste"><span class="ic">${ic('paste')}</span><b>Paste</b><span>Text you copied</span></button>
+      <button class="tile" id="a-scan"><span class="ic">${ic('camera')}</span><b>Photos</b><span>Less accurate</span></button>
+      <button class="tile" id="a-man"><span class="ic">${ic('edit')}</span><b>Type it in</b><span>By hand</span></button>
     </div>
     <p class="tiny muted" style="margin:0 2px">Labels are read on your phone. Nothing is uploaded.</p>`, {
     onMount: () => {
-      $('#a-scan').onclick = scanSheet;
-      $('#a-paste').onclick = () => pasteSheet();
+      // iPhone's Scan Text (Apple's own reader, on the phone) types the label into the box; read it as it arrives.
+      const box = $('#a-text'), found = $('#a-found'), go = $('#a-go');
+      let r = null, t = 0;
+      const read = () => {
+        const text = box.value;
+        r = text.trim() ? C.parseLabel(text) : null;
+        const n = r ? r.ingredients.length : 0, flagged = n ? r.ingredients.filter(i => i.check).length : 0;
+        go.disabled = !n;
+        found.className = `st-found tiny ${n ? 'ok' : text.trim() ? 'warn' : ''}`;
+        found.innerHTML = !text.trim() ? '' : n
+          ? `✓ Found ${plural(n, 'ingredient')}: ${esc(r.ingredients.slice(0, 6).map(i => i.name.replace(/\s*\(.*$/, '')).join(', '))}${n > 6 ? ', …' : ''}${flagged ? `. <b>${flagged} to check</b>` : ''}`
+          : 'No ingredients found yet. Get the whole Supplement Facts table in the frame, then Insert.';
+      };
+      box.addEventListener('input', () => { clearTimeout(t); t = setTimeout(read, 250); });
+      go.onclick = () => {
+        read();
+        if (!r || !r.ingredients.length) return;
+        box.blur();
+        editSupp(null, { ...r, name: r.name || '', rawText: box.value, scanned: true });
+        const flagged = r.ingredients.filter(i => i.check).length;
+        toast(`Found ${plural(r.ingredients.length, 'ingredient')}.${flagged ? ` ${plural(flagged, 'row')} marked to check.` : ''} Check them, then save.`, null, null, 5000);
+      };
+      $('#a-paste').onclick = async () => {
+        try { const x = await navigator.clipboard.readText(); if (!x || !x.trim()) return toast('Nothing copied yet'); box.value = x; read(); }
+        catch (e) { box.focus(); toast('Tap the box and choose Paste'); }
+      };
+      $('#a-scan').onclick = () => { import('./ocr.js').then(m => m.prewarm()).catch(() => {}); scanSheet(); };
       $('#a-man').onclick = () => editSupp(null, {});
     },
   });
@@ -858,10 +894,10 @@ function pasteSheet(extra = {}) {
   const kept = (extra.frontBlob ? 1 : 0) + (extra.photoBlob ? 1 : 0);
   sheet('Paste label text', `
     ${kept ? `<p class="tiny muted" style="margin:0 2px 8px">${kept === 2 ? 'Both photos' : 'Your photo'}${extra.name ? ` and the name ${esc(extra.name)}` : ''} will be kept with this supplement.</p>` : ''}
-    <div class="card small" style="margin-bottom:10px"><b>Use iPhone Live Text (very accurate)</b>
-      <ol class="muted" style="margin:6px 0 0;padding-left:18px;line-height:1.45"><li>Open the <b>Camera</b> and point it at the Supplement Facts.</li><li>Tap the <b>text icon</b> that appears (bottom right), then <b>Copy All</b>.</li><li>Come back and tap <b>Paste</b> below.</li></ol>
-      <div class="muted" style="margin-top:6px">Or press and hold the box below and choose <b>Scan Text</b> to read the label straight into it.</div></div>
-    <textarea class="in" id="pt" rows="8" placeholder="Supplement Facts&#10;Serving Size 2 Capsules&#10;Vitamin D3 (as cholecalciferol) 50 mcg 250%&#10;…"></textarea>`, {
+    <div class="card small" style="margin-bottom:10px"><b>Use your iPhone camera (most accurate)</b>
+      <ol class="muted" style="margin:6px 0 0;padding-left:18px;line-height:1.45"><li>Tap the box below, then tap it <b>again</b> to open the menu.</li><li>Tap <b>AutoFill</b>, then <b>Scan Text</b>.</li><li>Point the camera at the <b>Supplement Facts</b>. When the text is highlighted, tap <b>Insert</b>.</li></ol>
+      <div class="muted" style="margin-top:6px">Or copy the text with Live Text in the Camera or Photos app, then tap <b>Paste</b>.</div></div>
+    <textarea class="in" id="pt" rows="8" placeholder="Tap here, tap again, then AutoFill › Scan Text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>`, {
     foot: `<div class="row-btns"><button class="btn sec" id="pp">${ic('paste')}Paste</button><button class="btn" id="pr">Read text</button></div>`,
     onMount: () => {
       $('#pp').onclick = async () => { try { const t = await navigator.clipboard.readText(); if (t) $('#pt').value = t; else toast('Clipboard is empty'); } catch (e) { $('#pt').focus(); toast('Tap the box and choose Paste'); } };

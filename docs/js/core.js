@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.3.2';
+export const APP_VERSION = '2.4.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -350,6 +350,16 @@ export function normalizeOcrText(text, ocr = false) {
   return t;
 }
 
+/* Text that arrives as one long line (Scan Text into a one-line box, or a pasted run) gets one row per line, so
+   "… % Daily Value Vitamin C 250 mg 278% Niacin 10 mg 63% …" reads like the printed table. */
+const ROW_END = new RegExp(`(${NUM}\\s*${UNIT}(?![a-z0-9])(?:\\s*(?:<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%)?(?:\\s*[*†‡]+)?)\\s+(?=[A-Z])`, 'g');
+function splitRuns(t) {
+  return t.split('\n').map(l => (l.match(AMT_RE) || []).length < 3 ? l : l
+    .replace(/\s+(?=(?:supplement|nutrition)\s+facts|serving\s+size|servings?\s+per|amount\s+per|%\s*daily\s+value|\*+\s*daily\s+value|percent\s+daily|other\s+ingredients)/gi, '\n')
+    .replace(/((?:[Dd]aily|DAILY)\s+(?:[Vv]alue|VALUE)|(?:[Pp]er|PER)\s+(?:[Ss]erving|SERVING))\s+(?=[A-Z])/g, '$1\n')
+    .replace(ROW_END, '$1\n')).join('\n');
+}
+
 // Find the first amount+unit outside parentheses. depth0 = paren depth carried in from earlier lines.
 // An amount after an unclosed "(" counts as outside (the bracket wraps onto the next line and the
 // amount sits in the next column), unless it directly follows "(" or "(from ...".
@@ -437,7 +447,7 @@ export function parseServing(t) {
 export function parseLabel(text, opts = {}) {
   const raw = String(text || '');
   const ocr = !!opts.ocr;
-  const t = normalizeOcrText(raw, ocr);
+  const t = splitRuns(normalizeOcrText(raw, ocr));
   const sv = parseServing(t);
   const out = {
     servingSize: sv.servingSize || 1,
@@ -666,13 +676,15 @@ function finish(ings, ocr) {
   const seen = new Set();
   for (const ing of ings) {
     ing.name = tidyName(ing.name);
-    if (ing.detail) ing.detail = cleanFrag(ing.detail);
+    if (ing.detail) { ing.detail = cleanFrag(ing.detail); if (junkText(ing.detail)) delete ing.detail; }
     const k = (ing.name + '|' + ing.amount + '|' + ing.unit).toLowerCase();
     if (!ing.name || ing.name.length < 2 || seen.has(k) || /^(each|per|amount|size|total|serving)$/i.test(ing.name)) { ing.drop = true; continue; }
     seen.add(k);
     repairIng(ing, ocr);
-    if (ing.check) continue;
+    canonName(ing);
     const chk = dvCheck(ing);
+    // a guessed name whose amount doesn't fit the label's %DV either: say both
+    if (chk && ing.check) { ing.check = `${ing.check} ${chk.check.replace(/\.?$/, '.')}`; if (chk.fix != null) ing.fix = chk.fix; continue; }
     if (chk) {
       Object.assign(ing, chk);
       // a lost decimal point ("12 mg" for 1.2 mg) is the most common misread: fix it, keep the flag
@@ -833,6 +845,9 @@ export function guessNutrient(ing) {
   const nameBest = new Map();
   for (const [k, p] of PRINTED) { const v = nameLike(base, p); if (v > (nameBest.get(k) || 0)) nameBest.set(k, v); }
   for (const [k, v] of nameBest) if (v > 0.45) add(k, 2 * v, 'name');
+  // the nutrient's own word anywhere in the text ("Calcium Ascorbate and Calcium Citrate" names calcium)
+  const words = name.toLowerCase(), named = new Set();
+  for (const [k, p] of PRINTED) if (!named.has(k) && new RegExp(`\\b${p}\\b`).test(words)) { named.add(k); add(k, 0.8); }
   let first = true;
   for (const m of form.matchAll(/[a-z][a-z\-]+/g)) {
     for (const [re, k] of FORM_HINTS) if (re.test(m[0])) { add(k, first ? 1.2 : 0.5); first = false; }
@@ -852,6 +867,36 @@ function settleUnit(ing, key) {
   if (mcg && (typeof ing.dv !== 'number' || dvFits(ing, key, mcg) || !dvFits(ing, key, 'mg'))) {
     ing.unit = mcg === 'mcg RAE' || mcg === 'mcg DFE' ? mcg : 'mcg';
   }
+}
+/* Vitamins and minerals get the name labels print, whatever the text said: "Cyanocobalamin" becomes
+   "Vitamin B12 (as Cyanocobalamin)", "Magnesium Glycinate" becomes "Magnesium (as Magnesium Glycinate)", "Vit. B-12"
+   becomes "Vitamin B12". A name already printed that way ("Vitamin D3 (as Cholecalciferol)") is left as it is. */
+function canonName(ing) {
+  let key = canonKey(ing.name, ing.unit);
+  if (!NUTRIENTS[key] || NUTRIENTS[key].macro) return;
+  const name = ing.name, cut = name.search(/\s*[(\[]|\s+(?:as|from)\s/i);
+  const head = (cut >= 0 ? name.slice(0, cut) : name).trim(), rest = cut >= 0 ? name.slice(cut).trim() : '';
+  const plain = head.toLowerCase().replace(/[®™*†‡.]/g, '').replace(/\s+/g, ' ').trim();
+  if (PRINTED.some(([k, p]) => k === key && p === plain)) return;
+  // the nutrient's name is missing ("Calcium Ascorbate and Calcium Citrate"): its words can point to the wrong
+  // nutrient, so the label's %DV decides
+  if (typeof ing.dv === 'number' && !dvFits(ing, key)) {
+    const g = guessNutrient(ing);
+    if (g && g.key !== key && dvFits(ing, g.key)) {
+      key = g.key;
+      ing.check = ing.check || `The name was hard to read (“${name.length > 40 ? name.slice(0, 38) + '…' : name}”), so this is a best guess. Please check.`;
+    }
+  }
+  const shown = SHOWN[key] || key;
+  const vit = head.match(/^vit(?:amin|\.)?\s*([a-k])\s*-?\s*(\d{0,2})$/i);
+  if (vit && /^Vitamin /.test(shown) && shown === canonKey(head)) { ing.name = `Vitamin ${vit[1].toUpperCase()}${vit[2]}${rest ? ' ' + rest : ''}`; return; }
+  const src = (rest || head).replace(/^[(\[]\s*/, '').replace(/[)\]]\s*$/, '').replace(/^(?:as|from)\s+/i, '').trim();
+  ing.name = src && src.toLowerCase() !== shown.toLowerCase() && /\p{L}{3}/u.test(src) && !junkText(src) ? `${shown} (as ${src})` : shown;
+}
+// Smudges, not words: "ate) SS TT 1_mag i IR.", 'PS") 000'
+function junkText(s) {
+  const t = String(s || '').replace(/\s/g, ''), letters = (t.match(/\p{L}/gu) || []).length;
+  return /[_~|"=<>{}\\]/.test(t) || letters < t.length * 0.6 || !/\p{L}{3,}/u.test(t);
 }
 // "(as Sodium Chloride)" reads like words; "(asSodiumChioride ~~ 77)" doesn't, so a guessed name leaves it out.
 const cleanForm = f => /^[(\[](as|from|providing)\s+[A-Za-z]/i.test(f) && !/[~_=|<>{}\\]/.test(f);
