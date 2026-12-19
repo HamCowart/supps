@@ -12,7 +12,7 @@ A web app for iPhone (add it to the Home Screen from Safari) to log supplements 
 
 ## What it does
 
-- **Add a supplement** by scanning two photos (the front of the bottle for the name, brand, count and list icon, then the Supplement Facts for the ingredients), pasting text from iPhone Live Text, or typing it in. Amounts are checked against the label's %DV and likely misreads are flagged for review.
+- **Add a supplement** by scanning two photos (the front of the bottle for the name, brand, count and list icon, then the Supplement Facts for the ingredients), pasting text from iPhone Live Text, or typing it in. Amounts are checked against the label's %DV and likely misreads are flagged for review. If a photo can't be read, the app says which step failed, offers a quick reader test (Share › More › Check the label reader), and keeps your photos if you paste the label with Live Text instead.
 - **Log in one tap:** tap a name for your usual amount, use +/−, or tap a routine (Morning, Evening). Change the time if you took them earlier.
 - **Stats:** average daily intake of every ingredient across all products, % Daily Value, days above the adult upper limit (UL), ingredients that come from more than one product, consistency per supplement.
 - **How you feel:** quick 1 to 5 check-ins (energy, mood, sleep, digestion, pain, or your own measures) and a simple comparison of ratings on days with and without each supplement.
@@ -34,6 +34,6 @@ node test/e2e.mjs                           # full run in headless Chrome at iPh
 
 - `docs/js/core.js`: label parser, units, reference values, statistics, CSV/text exports (no DOM)
 - `docs/js/app.js`: screens; `ui.js`: sheets, dialogs, icons, charts; `store.js`: localStorage and IndexedDB (photos), backup/restore
-- `docs/js/ocr.js`: on-device label reading; `docs/ocr/`: tesseract.js 7.0.0 and the English model (Apache-2.0)
+- `docs/js/ocr.js`: on-device label reading; `docs/ocr/`: tesseract.js 7.0.0 and the English model (Apache-2.0). iPhones start with the basic engine build (the SIMD builds have failed on iPhones in other apps); every engine start reads a test label, and a build that fails switches to the other one.
 - `docs/js/pdf.js`: dependency-free PDF report writer
-- `docs/sw.js`: offline cache. Bump `VERSION` when you change files so phones pick up the update.
+- `docs/sw.js`: offline cache. When you change files, bump `VERSION` here and `APP_VERSION` in `docs/js/core.js` to the same value: an update installs only when every downloaded file is from that version (a unit test checks they match).

@@ -597,7 +597,7 @@ async function openAdd() {
     <p class="tiny muted" style="margin:0 2px">Labels are read on your phone. Nothing is uploaded.</p>`, {
     onMount: () => {
       $('#a-scan').onclick = scanSheet;
-      $('#a-paste').onclick = pasteSheet;
+      $('#a-paste').onclick = () => pasteSheet();
       $('#a-man').onclick = () => editSupp(null, {});
     },
   });
@@ -606,6 +606,77 @@ function pickPhoto(sel, onFile) {
   const inp = $(sel); inp.value = '';
   inp.onchange = () => { const f = inp.files && inp.files[0]; if (f) onFile(f); };
   inp.click();
+}
+// Name, brand, bottle count, form, photo and icon from the front of the bottle, into a new supplement's draft.
+function addFront(draft, front, formToo) {
+  const id = front.ideas || {};
+  Object.assign(draft, { frontBlob: front.photo, face: front.face, ideas: id });
+  if (id.name) draft.name = id.name;
+  if (id.brand) draft.brand = id.brand;
+  if (draft.stock == null && id.count) draft.stock = id.count;
+  if (formToo && id.form) draft.form = id.form;
+  return draft;
+}
+/* What went wrong with a photo, for the screen. The reader's own errors say which step failed (ocr.js ReadError);
+   anything else is shown with its technical detail so a screenshot is enough to find it. */
+function readProblem(e, ocr) {
+  if (e && e.step) return e;
+  const detail = ocr && ocr.describe ? ocr.describe(e) : `${(e && e.name) || 'Error'}: ${(e && e.message) || e}`;
+  if (!ocr) return { step: 'update', message: 'The app didn’t finish updating. Swipe it closed, open it again, then try again.', detail };
+  return { step: 'app', message: 'Something went wrong reading this photo. Retake it, or continue.', detail };
+}
+const TEST_FAIL = {
+  engine: 'The reader couldn’t start on this phone.', language: 'The reader’s English data didn’t load.',
+  reading: 'The reader stopped while reading the test label.', memory: 'The phone ran low on memory.',
+  wasm: 'The reader is turned off in this browser (no WebAssembly; Lockdown Mode does this).', offline: 'The reader needs internet the first time.',
+};
+/* Label reader details: what failed and why, a quick test of the reader on this phone, and the details to copy. */
+async function readerDetails(err = null) {
+  const ocr = await import('./ocr.js').catch(e => { err = err || readProblem(e, null); return null; });
+  const w = document.createElement('div');
+  w.id = 'dialog-wrap';
+  let test = '', busy = false;
+  const info = () => {
+    const rows = err ? [['problem', err.message], ['step', err.step], ['detail', err.detail]] : [];
+    if (test) rows.push(['test', test]);
+    const d = ocr ? ocr.diagnose() : { app: C.APP_VERSION, reader: 'its code didn’t load', device: navigator.userAgent };
+    for (const k in d) rows.push([k, d[k]]);
+    return rows.map(([k, v]) => `${k}: ${v}`).join('\n');
+  };
+  const draw = (res = '', cls = '') => {
+    w.innerHTML = `<div id="dialog" class="diag" role="dialog" aria-modal="true" aria-labelledby="dg-h">
+      <h3 id="dg-h">${err ? 'Why it didn’t read' : 'Label reader'}</h3>
+      <p>${err ? esc(err.message) : 'Reads a small test label to check that the reader works on this phone. Nothing is uploaded.'}</p>
+      <div class="dg-res ${cls}" id="dg-res" aria-live="polite">${esc(res)}</div>
+      <pre class="dg-info">${esc(info())}</pre>
+      <button class="btn" data-a="test" ${ocr && !busy ? '' : 'disabled'}>${busy ? 'Testing…' : 'Test the reader'}</button>
+      <button class="btn sec" data-a="copy">Copy details</button>
+      <button class="btn sec" data-a="close">Close</button></div>`;
+  };
+  draw();
+  document.body.appendChild(w);
+  w.onclick = async e => {
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (a === 'close' || e.target === w) { w.remove(); return; } // a running test finishes on its own
+    if (a === 'copy') {
+      try { await navigator.clipboard.writeText(info()); e.target.closest('[data-a]').textContent = 'Copied ✓'; }
+      catch (x) { const r = document.createRange(); r.selectNodeContents($('.dg-info', w)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('Press Copy on the selected text'); }
+      return;
+    }
+    if (a !== 'test' || busy || !ocr) return;
+    busy = true; draw('Starting the reader…');
+    const r = await ocr.selfTest((p, msg) => { const el = $('#dg-res', w); if (el) el.textContent = `${msg} ${Math.round(p * 100)}%`; });
+    busy = false;
+    if (r.ok) {
+      test = `passed (${r.build} build, ${(r.ms / 1000).toFixed(1)} s)`;
+      draw(`✓ The reader works on this phone.${!err ? '' : ['photo', 'reading', 'app', 'memory'].includes(err.step)
+        ? ' So it was this photo: retake it filling the frame, straight on, without glare.' : ' Retake the photos to read them now.'}`, 'ok');
+    } else {
+      test = r.error ? `failed: ${r.error.step}: ${r.error.detail}` : `misread the test label as “${r.text}”`;
+      const why = err && r.error && r.error.step === err.step ? 'The test failed too.' : TEST_FAIL[r.error?.step] || 'The reader misread the test label.';
+      draw(`✗ ${why} For now, add labels with Paste (Live Text). Copy details to share what went wrong.`, 'bad');
+    }
+  };
 }
 /* Scan: photo 1 = front of the bottle (name, brand, icon), photo 2 = Supplement Facts (ingredients).
    Each photo starts reading as soon as it is taken, so the results are usually ready by the time you tap Continue. */
@@ -616,11 +687,12 @@ function scanSheet() {
   };
   let closed = false, going = false;
   const ocrP = import('./ocr.js');
+  ocrP.catch(() => {}); // handled where it's used
   const urls = [];
   const status = k => {
     const s = sl[k];
     if (!s.file) return { t: s.d };
-    if (s.err) return { t: s.err, warn: true };
+    if (s.err) return { t: s.err.message, warn: true, det: true };
     if (!s.res) return { t: s.msg || 'Waiting…', busy: true };
     if (k === 'front') { const i = s.res.ideas, b = [i.name, i.brand].filter(Boolean); return b.length ? { t: b.join(' · '), ok: true } : { t: 'Photo saved. No name found; you can type it.', ok: true }; }
     const n = s.res.ingredients.length;
@@ -631,7 +703,7 @@ function scanSheet() {
     const s = sl[k], st = status(k);
     return `<div class="slot ${s.file ? 'has' : ''}" data-k="${k}">
       <div class="sl-ph">${s.thumb ? `<img src="${s.thumb}" alt="">` : `<b>${s.n}</b>`}</div>
-      <div class="sl-t"><b>${s.t}</b><span class="${st.ok ? 'ok' : st.warn ? 'warn' : ''}">${st.ok ? '✓ ' : ''}${esc(st.t)}</span>${st.busy ? `<div class="progress"><i style="width:${Math.round((s.p || 0) * 100)}%"></i></div>` : ''}</div>
+      <div class="sl-t"><b>${s.t}</b><span class="${st.ok ? 'ok' : st.warn ? 'warn' : ''}">${st.ok ? '✓ ' : ''}${esc(st.t)}${st.det ? ` <button class="lnk" data-det>Details</button>` : ''}</span>${st.busy ? `<div class="progress"><i style="width:${Math.round((s.p || 0) * 100)}%"></i></div>` : ''}</div>
       <div class="sl-b"><button class="btn sm ${next() === k ? '' : 'sec'}" data-cam ${going ? 'disabled' : ''} ${s.file ? 'aria-label="Retake"' : ''}>${ic('camera')}${s.file ? '' : 'Take'}</button><button class="btn sec sm" data-lib aria-label="Choose from your photos" ${going ? 'disabled' : ''}>${ic('image')}</button></div>
     </div>`;
   };
@@ -639,6 +711,11 @@ function scanSheet() {
     const box = $('#sc-slots'), go = $('#sc-go');
     if (!box || closed) return;
     box.innerHTML = slotHtml('front') + slotHtml('facts');
+    // When the reader can't help with the Supplement Facts, offer Live Text (it keeps the photos).
+    const f = sl.facts, readerDown = [sl.front, f].some(x => x.err && x.err.step !== 'photo');
+    $('#sc-alt').innerHTML = f.err || (f.res && !f.res.ingredients.length) ? `<div class="notice sc-alt"><span>${readerDown
+      ? 'You can still add this bottle: copy the Supplement Facts with Live Text and paste them, or tap Continue and type them in.'
+      : 'Live Text often reads labels better: copy the Supplement Facts and paste them.'}</span><button class="btn sec sm" id="sc-lt" ${going ? 'disabled' : ''}>${ic('paste')}Paste</button></div>` : '';
     const any = sl.front.file || sl.facts.file;
     go.disabled = !any || going;
     go.className = 'btn' + (any && !sl.facts.file ? ' sec' : '');
@@ -656,10 +733,30 @@ function scanSheet() {
     const url = URL.createObjectURL(file); urls.push(url);
     Object.assign(s, { file, thumb: url, res: null, err: null, p: 0, msg: 'Waiting…' });
     paint();
-    s.job = ocrP.then(ocr => (k === 'front' ? ocr.readFront : ocr.readLabel)(file, progress(k)))
+    s.job = (async () => {
+      let ocr;
+      try { ocr = await ocrP; } catch (e) { throw readProblem(e, null); }
+      try { return await (k === 'front' ? ocr.readFront : ocr.readLabel)(file, progress(k)); } catch (e) { throw readProblem(e, ocr); }
+    })()
       .then(r => { if (gen !== s.gen) return; s.res = r; s.thumb = r.face || (r.photo && URL.createObjectURL(r.photo)) || s.thumb; if (s.thumb.startsWith('blob:')) urls.push(s.thumb); })
-      .catch(e => { console.warn(e); if (gen !== s.gen) return; s.err = navigator.onLine === false ? 'The text reader needs internet the first time.' : 'Couldn’t read this photo. Retake it, or continue.'; })
+      .catch(e => { console.warn(e); if (gen !== s.gen) return; s.err = e; })
       .finally(() => { if (gen === s.gen) paint(); });
+  };
+  // Live Text instead of the reader: keep both photos and whatever the front gave, then paste the Supplement Facts.
+  const liveText = async () => {
+    if (going) return;
+    going = true; paint();
+    try {
+      await Promise.all([sl.front.job, sl.facts.job].map(j => j && j.catch(() => {})));
+      const ocr = await ocrP.catch(() => null);
+      const keep = (s, face) => (s.file && ocr ? ocr.photoOnly(s.file, face).catch(() => null) : null);
+      const front = sl.front.res || await keep(sl.front, true);
+      const facts = sl.facts.res ? sl.facts.res.photo : (await keep(sl.facts, false))?.photo;
+      if (closed) return;
+      const extra = front ? addFront({}, front, true) : {};
+      if (facts) extra.photoBlob = facts;
+      pasteSheet(extra);
+    } finally { going = false; paint(); }
   };
   const go = async () => {
     if (going || (!sl.front.file && !sl.facts.file)) return;
@@ -667,7 +764,8 @@ function scanSheet() {
     try {
       await Promise.all([sl.front.job, sl.facts.job].map(j => j && j.catch(() => {})));
       if (closed) return;
-      const ocr = await ocrP;
+      const ocr = await ocrP.catch(() => null);
+      if (!ocr) return finish(null, null); // the reader's code didn't load: carry on without it
       let front = sl.front.res, facts = sl.facts.res;
       if (front && (front.parsed.ingredients.length >= 2 || C.looksLikeFacts(front.text)) && !(facts && facts.ingredients.length)) {
         // A Supplement Facts panel in the first slot (or the two photos swapped): read it properly as the label.
@@ -694,37 +792,35 @@ function scanSheet() {
       Object.assign(draft, { servingSize: p.servingSize, form: p.form, rawText: front.text,
         ingredients: p.ingredients.map(i => ({ ...i, check: i.check || 'Read from the front of the bottle. Check it against the Supplement Facts.' })) });
     }
-    if (front) {
-      const id = front.ideas || {};
-      Object.assign(draft, { frontBlob: front.photo, face: front.face, ideas: id });
-      if (id.name) draft.name = id.name;
-      if (id.brand) draft.brand = id.brand;
-      if (draft.stock == null && id.count) draft.stock = id.count;
-      if (!facts && id.form) draft.form = id.form;
-    }
+    if (front) addFront(draft, front, !facts);
     const ings = draft.ingredients || [], n = ings.length, flagged = ings.filter(i => i.check).length;
     editSupp(null, draft);
     toast(n ? `Found ${plural(n, 'ingredient')}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.`
       : facts?.failed || (facts && !n) ? 'Couldn’t read the ingredients. Try Paste text (Live Text) or type them in.'
         : 'Add the ingredients from the Supplement Facts, then save.', null, null, 6000);
   };
-  sheet('Scan label', `<div id="sc-slots"></div>
+  sheet('Scan label', `<div id="sc-slots"></div><div id="sc-alt"></div>
     <p class="tiny muted" style="margin:10px 2px 0">Fill the frame, hold the phone straight on, and avoid glare. Text is read on your phone; nothing is uploaded.</p>`, {
     foot: `<button class="btn" id="sc-go" disabled>Continue</button>`,
     onClose: () => { closed = true; setTimeout(() => urls.forEach(u => URL.revokeObjectURL(u)), 1000); },
     onMount: () => {
       paint();
       $('#sc-slots').addEventListener('click', e => {
+        const d = e.target.closest('[data-det]');
+        if (d) return readerDetails(sl[d.closest('.slot').dataset.k].err);
         const b = e.target.closest('[data-cam],[data-lib]'); if (!b) return;
         const k = b.closest('.slot').dataset.k;
         pickPhoto(b.matches('[data-cam]') ? '#f-cam' : '#f-lib', f => take(k, f));
       });
+      $('#sc-alt').addEventListener('click', e => { if (e.target.closest('#sc-lt')) liveText(); });
       $('#sc-go').onclick = go;
     },
   });
 }
-function pasteSheet() {
+function pasteSheet(extra = {}) {
+  const kept = (extra.frontBlob ? 1 : 0) + (extra.photoBlob ? 1 : 0);
   sheet('Paste label text', `
+    ${kept ? `<p class="tiny muted" style="margin:0 2px 8px">${kept === 2 ? 'Both photos' : 'Your photo'}${extra.name ? ` and the name ${esc(extra.name)}` : ''} will be kept with this supplement.</p>` : ''}
     <div class="card small" style="margin-bottom:10px"><b>Use iPhone Live Text (very accurate)</b>
       <ol class="muted" style="margin:6px 0 0;padding-left:18px;line-height:1.45"><li>Open the <b>Camera</b> and point it at the Supplement Facts.</li><li>Tap the <b>text icon</b> that appears (bottom right), then <b>Copy All</b>.</li><li>Come back and tap <b>Paste</b> below.</li></ol>
       <div class="muted" style="margin-top:6px">Or press and hold the box below and choose <b>Scan Text</b> to read the label straight into it.</div></div>
@@ -732,7 +828,7 @@ function pasteSheet() {
     foot: `<div class="row-btns"><button class="btn sec" id="pp">${ic('paste')}Paste</button><button class="btn" id="pr">Read text</button></div>`,
     onMount: () => {
       $('#pp').onclick = async () => { try { const t = await navigator.clipboard.readText(); if (t) $('#pt').value = t; else toast('Clipboard is empty'); } catch (e) { $('#pt').focus(); toast('Tap the box and choose Paste'); } };
-      $('#pr').onclick = () => { const t = $('#pt').value; if (!t.trim()) return toast('Paste or type the label text first'); const r = C.parseLabel(t); editSupp(null, { ...r, rawText: t, scanned: true }); toast(r.ingredients.length ? `Found ${plural(r.ingredients.length, 'ingredient')}. Check them, then save.` : 'No ingredients found. Check the text or type them in.', null, null, 5000); };
+      $('#pr').onclick = () => { const t = $('#pt').value; if (!t.trim()) return toast('Paste or type the label text first'); const r = C.parseLabel(t); editSupp(null, { ...extra, ...r, name: r.name || extra.name || '', rawText: t, scanned: true }); toast(r.ingredients.length ? `Found ${plural(r.ingredients.length, 'ingredient')}. Check them, then save.` : 'No ingredients found. Check the text or type them in.', null, null, 5000); };
     },
   });
 }
@@ -939,13 +1035,16 @@ function openShare(defDays) {
       <details class="more"><summary>More</summary>
         ${C.hasSampleData(S) ? '<button class="btn sec" id="x-rmdemo" style="margin-bottom:8px">Remove sample data</button>' : ''}
         ${!S.supps.length ? '<button class="btn sec" id="x-demo" style="margin-bottom:8px">Load sample data</button>' : ''}
-        <button class="btn danger" id="x-wipe">Erase all data on this phone</button></details>`, {
+        <button class="btn sec" id="x-ocr" style="margin-bottom:8px">Check the label reader</button>
+        <button class="btn danger" id="x-wipe">Erase all data on this phone</button>
+        <p class="tiny muted" style="margin:10px 4px 0;text-align:center">Supps ${esc(C.APP_VERSION)}</p></details>`, {
       onMount: sh => {
         $('#x-r').onclick = e => { const b = e.target.closest('[data-d]'); if (b) { days = +b.dataset.d; draw(); } };
         $('#x-name').onchange = e => { S.settings.reportName = e.target.value.trim(); save(); };
         $$('[data-x]', sh).forEach(b => b.onclick = () => doExport(b.dataset.x, days));
         if ($('#x-demo')) $('#x-demo').onclick = () => { closeSheet(); loadDemo(); };
         if ($('#x-rmdemo')) $('#x-rmdemo').onclick = () => removeSample();
+        $('#x-ocr').onclick = () => readerDetails();
         $('#x-wipe').onclick = wipe;
       },
     });

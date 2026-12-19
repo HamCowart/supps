@@ -16,13 +16,14 @@ const DARK = !!process.env.DARK, DSF = +(process.env.DSF || 1);
 const ONLY = process.env.ONLY ? process.env.ONLY.split(',') : null;
 const shot = async (page, name) => { if (ONLY && !ONLY.includes(name)) return; await page.waitForTimeout(350); await page.screenshot({ path: `${SHOTS}/${DARK ? 'dark-' : ''}${name}.png` }); };
 const errors = [];
+let quiet = false; // steps that make the reader fail on purpose expect its warnings
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] });
 const ctx = await browser.newContext({ ...devices['iPhone 13'], deviceScaleFactor: DSF, colorScheme: DARK ? 'dark' : 'light', acceptDownloads: true });
 const page = await ctx.newPage();
 page.setDefaultTimeout(8000);
 page.on('pageerror', e => errors.push('pageerror: ' + e.message));
 // "Estimating resolution as N" is the OCR engine's own log line, not an app error.
-page.on('console', m => { if ((m.type() === 'error' || m.type() === 'warning') && !/^Estimating resolution as \d+$/.test(m.text())) errors.push(`console.${m.type()}: ${m.text()}`); });
+page.on('console', m => { if (!quiet && (m.type() === 'error' || m.type() === 'warning') && !/^Estimating resolution as \d+$/.test(m.text())) errors.push(`console.${m.type()}: ${m.text()}`); });
 page.on('dialog', d => { errors.push('native dialog: ' + d.message()); d.dismiss(); });
 const step = async (label, fn) => { try { await Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error('step took over 3 minutes')), 180000))]); console.log('ok  ', label); } catch (e) { console.log('FAIL', label, '-', e.message.split('\n')[0]); errors.push(label + ': ' + e.message.split('\n')[0]); await page.screenshot({ path: `${SHOTS}/fail-${label.replace(/\W+/g, '-')}.png` }).catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.getElementById('dialog-wrap')?.remove()).catch(() => {}); } };
 const tap = sel => page.locator(sel).first().tap();
@@ -147,8 +148,61 @@ await step('invalid backup file is rejected', async () => {
   await page.waitForTimeout(300); const t = await page.locator('#toast').innerText(); if (!/isn.t a Supps backup/.test(t)) throw new Error(t);
   await tap('#sheet [data-close]');
 });
+const openScan = async () => {
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add');
+  await page.waitForSelector('#a-scan, #dialog');
+  if (await page.locator('#dialog').count()) await page.locator('#dialog [data-i="1"]').tap(); // keep the sample data
+  await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+};
+const reloadWith = async flags => {
+  await page.evaluate(f => { for (const k of ['supps.ocrTest', 'supps.ocrBuild']) { if (f[k]) localStorage.setItem(k, f[k]); else localStorage.removeItem(k); } }, flags);
+  await page.reload(); await page.waitForSelector('#tabs');
+};
+await step('reader fails: says why, Details tests it, Live Text keeps both photos', async () => {
+  quiet = true;
+  await reloadWith({ 'supps.ocrTest': 'fail-all' });
+  await openScan();
+  await pick('.slot[data-k=front] [data-lib]', FRONT);
+  await pick('.slot[data-k=facts] [data-lib]', FIXTURE);
+  await page.waitForFunction(() => document.querySelectorAll('.slot .sl-t span.warn').length === 2, null, { timeout: 60000 });
+  const msgs = await page.$$eval('.slot .sl-t span.warn', s => s.map(x => x.textContent));
+  if (!msgs.every(m => /couldn’t start on this phone/.test(m) && /Details/.test(m))) throw new Error(msgs.join(' / '));
+  if (!(await page.locator('#sc-lt').count())) throw new Error('no Live Text button');
+  await shot(page, '22c-reader-failed');
+  await tap('.slot[data-k=facts] [data-det]'); await page.waitForSelector('#dialog.diag');
+  const info = await page.locator('.dg-info').innerText();
+  if (!/step: engine/.test(info) || !/missing-core/.test(info) || !/app: 2\.\d+\.\d+/.test(info)) throw new Error(info.slice(0, 300));
+  await shot(page, '22d-details');
+  await tap('#dialog [data-a=test]');
+  await page.waitForSelector('.dg-res.bad', { timeout: 60000 });
+  await shot(page, '22e-details-test');
+  await tap('#dialog [data-a=close]');
+  await tap('#sc-lt'); await page.waitForSelector('#pt');
+  const kept = await page.locator('#sheet .sh-body').innerText(); if (!/Both photos/.test(kept)) throw new Error('paste sheet: ' + kept.slice(0, 120));
+  await page.fill('#pt', LABEL); await tap('#pr'); await page.waitForSelector('#s-save');
+  const got = { photos: await page.locator('.pht img').count(), n: await page.locator('.irw').count() };
+  if (got.photos !== 2 || got.n !== 5) throw new Error(JSON.stringify(got));
+  await shot(page, '22f-live-text-kept-photos');
+  await tap('#sheet [data-close]');
+  await reloadWith({});
+  quiet = false;
+});
+await step('reader: a build that won\'t start falls back to the other', async () => {
+  quiet = true;
+  await reloadWith({ 'supps.ocrTest': 'fail-first' });
+  await openScan();
+  await pick('.slot[data-k=facts] [data-lib]', FIXTURE);
+  await page.waitForFunction(() => document.querySelector('.slot[data-k=facts] .sl-t span.ok, .slot[data-k=facts] .sl-t span.warn'), null, { timeout: 90000 });
+  const t = await page.locator('.slot[data-k=facts] .sl-t span').first().innerText();
+  if (!/Found \d+ ingredient/.test(t)) throw new Error(t);
+  const d = await page.evaluate(async () => ({ ...(await import('./js/ocr.js')).diagnose(), stored: localStorage.getItem('supps.ocrBuild') }));
+  if (!/basic → auto/.test(d.tried) || d.stored !== 'auto') throw new Error(JSON.stringify(d));
+  await tap('#sheet [data-close]');
+  await reloadWith({});
+  quiet = false;
+});
 await step('scan label: front + Supplement Facts (on-device OCR)', async () => {
-  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await openScan();
   await shot(page, '22a-scan');
   const t0 = Date.now();
   await pick('.slot[data-k=front] [data-lib]', FRONT);
@@ -170,7 +224,7 @@ await step('scan label: front + Supplement Facts (on-device OCR)', async () => {
   await shot(page, '23c-supps-icons');
 });
 await step('scan: a Supplement Facts photo in the first slot still reads', async () => {
-  await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await openScan();
   await pick('.slot[data-k=front] [data-lib]', FIXTURE);
   await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 90000 });
   const got = { n: await page.locator('.irw').count(), front: await page.locator('.pht[data-ph=front] img').count(), facts: await page.locator('.pht[data-ph=facts] img').count() };
@@ -209,6 +263,16 @@ await step('text summary to clipboard', async () => {
   const t = await page.evaluate(() => navigator.clipboard.readText());
   if (!/Supplement summary/.test(t)) throw new Error('clipboard: ' + t.slice(0, 80));
   fs.writeFileSync('/tmp/e2e-summary.txt', t);
+});
+await step('check the label reader (Share → More)', async () => {
+  await page.locator('#sheet details.more summary').tap();
+  await tap('#x-ocr'); await page.waitForSelector('#dialog.diag');
+  await tap('#dialog [data-a=test]'); await page.waitForSelector('.dg-res.ok', { timeout: 60000 });
+  const r = await page.locator('.dg-res').innerText(); if (!/works on this phone/.test(r)) throw new Error(r);
+  await shot(page, '24b-reader-check');
+  await tap('#dialog [data-a=copy]'); await page.waitForTimeout(200);
+  const c = await page.evaluate(() => navigator.clipboard.readText()); if (!/test: passed \(basic build/.test(c)) throw new Error(c.slice(0, 200));
+  await tap('#dialog [data-a=close]');
 });
 await step('backup → erase → restore', async () => {
   const n0 = downloads.length; await tap('[data-x=backup]');
@@ -252,7 +316,7 @@ await step('works offline (app + label reader)', async () => {
   await page.evaluate(() => navigator.serviceWorker.ready);
   await ctx.setOffline(true);
   await page.reload(); await page.waitForSelector('#ql .row', { timeout: 8000 });
-  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await tap('#a-scan'); await page.waitForSelector('.slot[data-k=front]');
+  await openScan();
   await pick('.slot[data-k=front] [data-lib]', FRONT);
   await pick('.slot[data-k=facts] [data-lib]', FIXTURE);
   await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 60000 });

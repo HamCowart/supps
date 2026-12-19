@@ -1,5 +1,6 @@
-/* Offline support. The app shell is cached per version; the label reader (ocr/) is cached on first use. */
-const VERSION = '2.2.0';
+/* Offline support. The app shell is cached per version; the label reader (ocr/) is cached on first use.
+   Keep VERSION equal to APP_VERSION in js/core.js: an update installs only when the files it downloaded say so. */
+const VERSION = '2.2.1';
 const SHELL_CACHE = 'supps-shell-' + VERSION;
 const OCR_CACHE = 'supps-ocr-7.0.0';
 const SHELL = [
@@ -8,8 +9,23 @@ const SHELL = [
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
+/* Install all app files together, fresh, and only if they are all from this version. Each file is fetched with
+   ?v=VERSION, which no browser or CDN cache has seen, so a CDN still serving some old files right after an update
+   can't mix two versions (new ocr.js with an old core.js fails to load). If anything is off the install fails,
+   the current version keeps running, and the browser tries again on a later visit. */
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(SHELL_CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))));
+  e.waitUntil((async () => {
+    const got = await Promise.all(SHELL.map(async u => {
+      const res = await fetch(new Request(`${u}?v=${VERSION}`, { cache: 'reload' }));
+      if (!res.ok) throw new Error(`${u}: HTTP ${res.status}`);
+      // Stored under the plain URL as a fresh Response, so it keeps no trace of the ?v= address.
+      return [u, new Response(await res.blob(), { headers: { 'Content-Type': res.headers.get('Content-Type') || '' } })];
+    }));
+    const core = await got.find(([u]) => u === 'js/core.js')[1].clone().text();
+    if (!core.includes(`APP_VERSION = '${VERSION}'`)) throw new Error('js/core.js is from another version');
+    const c = await caches.open(SHELL_CACHE);
+    await Promise.all(got.map(([u, res]) => c.put(u, res)));
+  })());
 });
 
 self.addEventListener('activate', e => {
