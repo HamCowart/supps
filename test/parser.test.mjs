@@ -264,7 +264,9 @@ test('serving size variants', () => {
   assert.equal(parseLabel('Serving Size: two tablets\nZinc 15 mg').servingSize, 2);
   assert.equal(parseLabel('Serving size 1/2 teaspoon\nMagnesium 200 mg').servingSize, 0.5);
   assert.equal(parseLabel('Serving size 1/2 teaspoon\nMagnesium 200 mg').form, 'tsp');
-  assert.equal(parseLabel('Serving Size: 1 mL (about 30 drops)\nVitamin D3 25 mcg').form, 'ml');
+  // the count is in drops, so one logged unit is a drop (it used to say mL with 30 per serving, which didn't add up)
+  assert.equal(parseLabel('Serving Size: 1 mL (about 30 drops)\nVitamin D3 25 mcg').form, 'drop');
+  assert.equal(parseLabel('Serving Size: 1 mL (about 30 drops)\nVitamin D3 25 mcg').servingSize, 30);
 });
 
 test('single-line Live Text (everything on one line)', () => {

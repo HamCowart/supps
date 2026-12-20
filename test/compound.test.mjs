@@ -47,3 +47,13 @@ test('CSV regimen names the compound row as its own ingredient', () => {
   const csv = C.csvRegimen(S, C.computeStats(S, { days: 7, now }));
   assert.match(csv, /Magnesium Malate,Magnesium malate,1500/);
 });
+
+test('after removing the compound row by hand, the one magnesium row counts as before', () => {
+  const st = statsFor([{ name: 'Magnesium (as magnesium malate)', amount: 225, unit: 'mg' }]);
+  assert.equal(Math.round(C.inUnit(mg(st).avg, 'mg')), 225);
+});
+
+test('serving given in mL with a drop count: one unit is a drop', () => {
+  assert.deepEqual(C.parseServing('Serving Size: 0.5 mL (approx. 15 drops)').form, 'drop');
+  assert.deepEqual(C.parseServing('Serving Size: 1 Dropperful (1 mL)').form, 'dropper');
+});

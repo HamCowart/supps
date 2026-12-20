@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.5.1';
+export const APP_VERSION = '2.5.2';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -432,6 +432,8 @@ export function parseServing(t) {
     else if (counted) out.servingSize = toCount(counted[1]); // "6.5 Grams (Approx. 1 Scoop)": the weight comes first
     else if (lead) out.servingSize = 1;
     out.form = guessForm(s.replace(/\(.*$/, '')) || guessForm(s);
+    // "0.5 mL (approx. 15 drops)": the count is in drops, so one unit is a drop
+    if (counted && out.servingSize === toCount(counted[1]) && (!lead || out.servingSize !== toCount(lead[1]) || /^(ml|g|gm|grams?)\.?$/i.test(lead[2]))) out.form = guessForm(counted[0]) || out.form;
   }
   if (!out.servingSize) {
     const ap = t.match(/amount\s*per\s*(\d+|one|two|three|four)\s+([a-z ]+)/i);

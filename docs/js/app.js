@@ -7,7 +7,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.5.1';
+const BUILD = '2.5.2';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -172,15 +172,18 @@ function rowHtml(s) {
   const bits = [];
   if (tt) bits.push(`<button class="ok" data-edit="${esc(tt.lastId)}" aria-label="Edit or delete today's entry for ${esc(s.name)}">✓ ${tt.n > 1 ? `${fmtNum(tt.n)} · ` : ''}${esc(fmtTime(tt.last))}</button>`);
   if (dl != null && dl <= 7) bits.push(`<span class="low">${dl <= 0 ? 'Out of stock?' : `~${dl} day${dl === 1 ? '' : 's'} left`}</span>`);
-  if (!tt) bits.push(esc(s.brand ? s.brand : ingSummary(s)));
+  if (!tt) bits.push(esc(ingSummary(s))); // what one tap logs: one pill, drop or dropper, not a whole serving
   return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${bits.filter(Boolean).join(' · ') || esc(formWord(s.form, 1))}</div></div>
     <div class="step"><button class="minus" data-d="-1" aria-label="One less ${esc(s.name)}">−</button><button class="q" aria-label="${esc(s.name)} amount">${fmtNum(n)}</button><button class="plus" data-d="1" aria-label="One more ${esc(s.name)}">+</button></div></div>`;
 }
+// What one tap logs: one capsule, drop, dropper… (not a whole serving), with what is in it.
 function ingSummary(s) {
-  const l = C.ingList(s);
-  if (!l.length) return formWord(s.form, 1);
-  if (l.length > 3) return `${l.length} ingredients`;
-  return l.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${fmtNum(+i.amount)} ${C.normUnit(i.unit)}`).join(' · ');
+  const l = C.ingList(s), ss = +s.servingSize > 0 ? +s.servingSize : 1, comp = C.compoundRows(l);
+  const one = `1 ${formWord(s.form, 1)}`;
+  if (!l.length) return one;
+  const shown = l.filter(i => !comp.has(i));
+  if (shown.length > 3) return `${one} · ${shown.length} ingredients`;
+  return `${one} = ` + shown.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${fmtNum(+(+i.amount / ss).toPrecision(3))} ${C.normUnit(i.unit)}`).join(' · ');
 }
 function drawRows() {
   const q = search.trim().toLowerCase();
@@ -202,7 +205,8 @@ function setQty(id, n) {
 function pickQty(id) {
   const s = byId(id), cur = qty[id] || 0;
   const opts = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10];
-  sheet(`${s.name}`, `<p class="muted small" style="margin-top:0">How many ${esc(formWord(s.form, 2))}?</p>
+  const ss = +s.servingSize > 0 ? +s.servingSize : 1;
+  sheet(`${s.name}`, `<p class="muted small" style="margin-top:0">How many ${esc(formWord(s.form, 2))}?${ss !== 1 ? ` The label’s serving is ${fmtNum(ss)} ${esc(formWord(s.form, ss))}; log what you actually took.` : ''}</p>
     <div class="qpick">${opts.map(o => `<button data-v="${o}" class="${o === cur ? 'on' : ''}">${o === 0.5 ? '½' : o === 1.5 ? '1½' : o}</button>`).join('')}</div>
     <label class="f">Other amount</label><div class="row-btns"><input class="in" id="qv" inputmode="decimal" placeholder="e.g. 2.5" value="${cur || ''}"><button class="btn sm" id="qok" style="flex:none">Set</button></div>
     ${cur ? '<button class="btn sec" id="q0" style="margin-top:12px">Clear</button>' : ''}`, {
@@ -981,7 +985,7 @@ function editSupp(s, draft = {}) {
       <div class="ideas" id="s-in-brand">${chips('brand', d.name, d.brand)}</div></div></div>
     <div class="grid3" style="margin-top:4px">
       <div><label class="f">Form</label><select class="in" id="s-form">${FORM_LIST.map(f => `<option value="${f}" ${f === d.form ? 'selected' : ''}>${esc(formWord(f, 1))}</option>`).join('')}</select></div>
-      <div><label class="f">Serving size</label><input class="in" id="s-ss" inputmode="decimal" value="${esc(d.servingSize)}" aria-label="Units per serving"></div>
+      <div><label class="f">Per serving</label><input class="in" id="s-ss" inputmode="decimal" value="${esc(d.servingSize)}" aria-label="Units per serving"></div>
       <div><label class="f">In bottle</label><input class="in" id="s-stock" inputmode="numeric" value="${esc(d.stock)}" placeholder="optional" aria-label="Count in bottle"></div></div>
     <label class="f" style="display:flex;justify-content:space-between"><span>Ingredients per serving</span><span style="font-weight:500">as printed on the label</span></label>
     <div class="ingt" id="s-ing">${d.ingredients.map(ingRow).join('')}</div>
