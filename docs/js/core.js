@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.5.0';
+export const APP_VERSION = '2.5.1';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -744,7 +744,12 @@ function finish(ings, ocr) {
       }
     }
   }
-  return ings.filter(i => !i.drop && canonKey(i.name) !== 'Calories').map(({ drop, tailOpen, unitGuess, ...i }) => i);
+  const kept = ings.filter(i => !i.drop && canonKey(i.name) !== 'Calories').map(({ drop, tailOpen, unitGuess, ...i }) => i);
+  for (const i of compoundRows(kept)) {
+    i.name = titleCase(saltOf(i.name));
+    if (/% ?DV/.test(i.check || '')) { delete i.check; delete i.fix; if (i.orig != null) { i.amount = i.orig; delete i.orig; } }
+  }
+  return kept;
 }
 
 /* --------------------------------------------- reading repair (camera text and Live Text) */
@@ -1098,6 +1103,56 @@ export function guessName(ings) {
   return `${two} + ${names.length - 2} more`;
 }
 
+/* ------------------------------------------------------- mineral compounds
+   Mineral labels often print two rows: "Magnesium (as magnesium malate) 225 mg 54%" is the magnesium itself, and
+   "Magnesium Malate 1,500 mg †" is the weight of the whole compound (magnesium + malic acid), which holds that same
+   225 mg. Only the first counts as magnesium. The second is kept as its own ingredient ("Magnesium malate"), with no
+   %DV or upper limit, so it is never added to the mineral twice. */
+const MINERALS = new Set(['Magnesium', 'Calcium', 'Zinc', 'Iron', 'Potassium', 'Selenium', 'Chromium', 'Copper', 'Manganese', 'Iodine', 'Molybdenum', 'Sodium', 'Boron', 'Phosphorus', 'Chloride']);
+const SALT = /\b(?:(?:bis|di|tri)?glycinates?|malates?|citrates?|oxides?|carbonates?|gluconates?|picolinates?|chelates?|aspartates?|(?:l-)?threonates?|taurates?|taurinates?|orotates?|lactates?|sulfates?|sulphates?|chlorides?|ascorbates?|phosphates?|fumarates?|succinates?|bicarbonates?|hydroxides?|iodides?|iodates?|selenates?|selenites?|selenomethionine|methionine|polynicotinate|nicotinates?|molybdates?|borates?|citramate|hydroxyapatite|amino acid)\b/i;
+// the compound a row names: "Magnesium Malate" -> "magnesium malate"; "Magnesium (as Magnesium Malate)" -> same
+function saltOf(name) {
+  const n = String(name || '').toLowerCase().replace(/[®™*†‡]/g, ' ');
+  const inner = n.match(/\((?:as|from)\s+([^)]*)\)?/);
+  const s = (inner ? inner[1] : n.replace(/\(.*$/, '')).replace(/\s+/g, ' ').trim();
+  return SALT.test(s) ? s : '';
+}
+const isBareSalt = name => { const head = String(name || '').replace(/\(.*$/, '').trim(); return !!saltOf(head) && SALT.test(head); };
+const saltWords = s => new Set((s.match(new RegExp(SALT.source, 'gi')) || []).map(w => w.toLowerCase().replace(/^(bis|di|tri)(?=glycinate)/, '').replace(/s$/, '')));
+/* The rows of one label that are a compound's own weight, not more of the mineral: for a mineral printed twice, the
+   larger row is the compound when it is named as one ("Magnesium Malate") or names the same compound as the smaller
+   row, and the smaller row is a plausible share of it (4-70%). */
+export function compoundRows(ings) {
+  const out = new Set(), by = new Map();
+  for (const i of ings || []) {
+    if (!i || !i.name || !(+i.amount > 0)) continue;
+    const k = canonKey(i.name, i.unit);
+    if (!MINERALS.has(k)) continue;
+    const c = toCanon(+i.amount, i.unit, k, i.name);
+    if (c.fam !== 'mass') continue;
+    if (!by.has(k)) by.set(k, []);
+    by.get(k).push({ i, v: c.v, salt: saltOf(i.name) });
+  }
+  for (const rows of by.values()) {
+    if (rows.length < 2) continue;
+    rows.sort((a, b) => a.v - b.v);
+    for (let j = rows.length - 1; j > 0; j--) {
+      const big = rows[j];
+      if (!big.salt) continue;
+      const bw = saltWords(big.salt);
+      const el = rows.slice(0, j).find(r => !out.has(r.i) && r.v / big.v >= 0.04 && r.v / big.v <= 0.7
+        && (isBareSalt(big.i.name) || !r.salt || [...saltWords(r.salt)].some(w => bw.has(w))));
+      if (el) out.add(big.i);
+    }
+  }
+  return out;
+}
+// What a row counts as in this label: the nutrient, or for a compound row the compound itself ("Magnesium malate").
+export function ingKey(i, compounds) {
+  if (compounds && compounds.has(i)) return sentenceCase(saltOf(i.name));
+  return canonKey(i.name, i.unit);
+}
+
 /* ------------------------------------------------------- supplements & logs */
 export const ingList = s => (s.ingredients || []).filter(i => i && i.name && isFinite(+i.amount) && +i.amount > 0);
 // Definition in force at time ts (supports "formula changed" history).
@@ -1112,8 +1167,9 @@ export function perUnit(def) {
   if (hit && hit.ings === def.ingredients && hit.ss === def.servingSize) return hit.val;
   let c;
   const ss = +def.servingSize > 0 ? +def.servingSize : 1;
-  c = ingList(def).map(i => {
-    const key = canonKey(i.name, i.unit);
+  const list = ingList(def), comp = compoundRows(list);
+  c = list.map(i => {
+    const key = ingKey(i, comp);
     const k = toCanon(+i.amount / ss, i.unit, key, i.name);
     return { key, fam: k.fam, v: k.v, ulv: k.ulv, name: i.name };
   });
@@ -1282,9 +1338,9 @@ export function csvLog(S, from = 0) {
     const [d, t] = isoLocal(l.ts).split(' ');
     const base = [d, t, s ? s.name : '(removed)', s && s.brand, it.q, s ? formWord(s.form, it.q) : ''];
     const ss = def && +def.servingSize > 0 ? +def.servingSize : 1;
-    const list = def ? ingList(def) : [];
+    const list = def ? ingList(def) : [], comp = compoundRows(list);
     if (!list.length) rows.push([...base, '', '', '', '', l.note]);
-    for (const i of list) rows.push([...base, i.name, canonKey(i.name, i.unit), round(+i.amount / ss * it.q), normUnit(i.unit), l.note]);
+    for (const i of list) rows.push([...base, i.name, ingKey(i, comp), round(+i.amount / ss * it.q), normUnit(i.unit), l.note]);
   }
   return toCSV(rows);
 }
@@ -1300,9 +1356,9 @@ export function csvRegimen(S, st) {
   for (const s of S.supps) {
     const su = st.supps.find(x => x.sid === s.id), dt = dates.get(s.id);
     const tail = [su ? round(su.avgPerDay, 3) : 0, su ? su.daysTaken : 0, st.N, dt ? dayKey(dt.first) : '', dt ? dayKey(dt.last) : '', s.archived ? 'yes' : '', s.notes];
-    const list = ingList(s);
+    const list = ingList(s), comp = compoundRows(list);
     if (!list.length) rows.push([s.name, s.brand, s.form, s.servingSize, '', '', '', '', ...tail]);
-    for (const i of list) rows.push([s.name, s.brand, s.form, s.servingSize, i.name, canonKey(i.name, i.unit), +i.amount, normUnit(i.unit), ...tail]);
+    for (const i of list) rows.push([s.name, s.brand, s.form, s.servingSize, i.name, ingKey(i, comp), +i.amount, normUnit(i.unit), ...tail]);
   }
   return toCSV(rows);
 }

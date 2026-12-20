@@ -7,7 +7,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.5.0';
+const BUILD = '2.5.1';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -452,7 +452,7 @@ function ingDetail(st, i) {
   const r = NUTRIENTS[i.key], base = r && i.fam === 'mass' ? (u => u * (C.inUnit(1, r.unit) ? 1 / C.inUnit(1, r.unit) : 1)) : null;
   const dvBase = r && r.dv && i.fam === 'mass' ? r.dv / C.inUnit(1, r.unit) : null;
   const ulBase = r && r.ul && i.fam === 'mass' ? r.ul / C.inUnit(1, r.unit) : null;
-  const names = [...new Set(st.logs.flatMap(l => l.items.map(it => byId(it.s)).filter(Boolean)).flatMap(s => C.ingList(s).filter(x => C.canonKey(x.name, x.unit) === i.key).map(x => x.name)))];
+  const names = [...new Set(st.logs.flatMap(l => l.items.map(it => byId(it.s)).filter(Boolean)).flatMap(s => { const l = C.ingList(s), comp = C.compoundRows(l); return l.filter(x => C.ingKey(x, comp) === i.key).map(x => x.name); }))];
   void base;
   sheet(i.key, `
     <div class="kpis" style="grid-template-columns:repeat(3,minmax(0,1fr))">
@@ -953,9 +953,11 @@ function editSupp(s, draft = {}) {
   const ingRow = (i, idx) => {
     const u = C.normUnit(i.unit), units = [...new Set([...C.UNIT_CHOICES, u])];
     const key = i.name ? C.canonKey(i.name, i.unit) : '';
+    // "Magnesium Malate 1,500 mg" under "Magnesium (as magnesium malate) 225 mg": the compound's weight, not more magnesium
+    const compound = !!i.name && C.compoundRows(d.ingredients).has(i);
     const known = key && NUTRIENTS[key] && !NUTRIENTS[key].macro;
     return `<div class="irw" data-i="${idx}"><div class="ir ${i.check ? 'chk' : ''}"><input data-f="name" value="${esc(i.name)}" placeholder="Ingredient" list="nutrients" autocomplete="off" aria-label="Ingredient name"><input data-f="amount" inputmode="decimal" value="${esc(i.amount)}" placeholder="0" aria-label="Amount"><select data-f="unit" aria-label="Unit">${units.map(x => `<option ${x === u ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select><button class="x" data-del aria-label="Remove">×</button></div>
-      ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
+      ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : compound ? `<div class="ikey">whole compound’s weight · not added to ${esc(key)} (the row above is the ${esc(key.toLowerCase())} in it)</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
       ${i.detail ? `<div class="idet">${esc(i.detail.length > 120 ? i.detail.slice(0, 117) + '…' : i.detail)}</div>` : ''}</div>`;
   };
   const thumbs = () => ['front', 'facts', 'facts2'].filter(k => k !== 'facts2' || ph[k].url).map(k => {

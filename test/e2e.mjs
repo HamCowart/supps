@@ -275,6 +275,18 @@ await step('Scan Text in two parts: the rest of the label, shared rows once', as
   const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('rows ' + n);
   await tap('#sheet [data-close]');
 });
+await step('magnesium printed twice (mineral + whole compound): only the mineral counts', async () => {
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-text');
+  if (await page.locator('#dialog').count()) await page.locator('#dialog [data-i="1"]').tap();
+  await page.locator('#a-text').tap();
+  await page.fill('#a-text', 'Supplement Facts\nServing Size 2 Capsules\nAmount Per Serving % Daily Value\nMagnesium (as magnesium malate) 200 mg 48%\nMagnesium Malate 1,300 mg †\n† Daily Value not established.');
+  await page.waitForSelector('#a-go:not([disabled])'); await tap('#a-go'); await page.waitForSelector('#s-save');
+  const hint = await page.locator('.irw').nth(1).innerText(); if (!/not added to Magnesium/.test(hint)) throw new Error('hint: ' + hint);
+  await page.waitForTimeout(200); await shot(page, '21b-compound-row');
+  await page.fill('#s-name', 'Mg test'); await tap('#s-save'); await page.waitForTimeout(300);
+  const per = await page.evaluate(() => { const s = window.__supps.S.supps.at(-1); return window.__supps.C ? null : s.ingredients.map(i => i.name + ' ' + i.amount); });
+  console.log('     saved', JSON.stringify(per));
+});
 await step('scan: a Supplement Facts photo in the first slot still reads', async () => {
   await openScan();
   await pick('.slot[data-k=front] [data-lib]', FIXTURE);
