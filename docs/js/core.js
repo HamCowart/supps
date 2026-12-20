@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.4.0';
+export const APP_VERSION = '2.5.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -546,6 +546,55 @@ export function mergeReads(a, b) {
   for (const k of ['servingsPerContainer', 'stock']) if (r[k] == null && Q[k] != null) r[k] = Q[k];
   if (!P.servingsPerContainer && Q.servingsPerContainer) { r.servingSize = Q.servingSize; r.form = Q.form; }
   r.name = guessName(out);
+  return r;
+}
+
+/* Two photos (or two scans) of different parts of one label, e.g. the two halves of a panel that wraps around the
+   bottle. Rows seen in both are kept once: same nutrient and amount, or names a misread letter or two apart. When the
+   two disagree on the amount, one row is kept with a note to check. Rows only one part has are kept in label order. */
+export function combineLabels(a, b) {
+  if (!b || !(b.ingredients || []).length) return a;
+  if (!a || !(a.ingredients || []).length) return b;
+  const key = x => canonKey(x.name, x.unit);
+  const full = x => String(x.name || '').toLowerCase().replace(/[®™©*†‡§]/g, '').replace(/[^a-z0-9()]+/g, ' ').trim();
+  const near = (p, q) => { const n = Math.max(p.length, q.length); return n > 0 && lev(p, q, Math.ceil(n * 0.3)) <= Math.max(1, Math.round(n * 0.2)); };
+  const famV = x => toCanon(+x.amount, x.unit, key(x), x.name);
+  const sameAmt = (x, y) => { const p = famV(x), q = famV(y); return p.fam === q.fam && p.v > 0 && Math.abs(p.v - q.v) <= p.v * 0.005; };
+  // 'same' row in both, 'differs' = same row read with two amounts, null = different rows
+  const match = (x, y) => {
+    const sk = key(x) === key(y), sn = near(stripName(x.name), stripName(y.name)), sf = near(full(x), full(y));
+    if (sameAmt(x, y)) return sk || sn || sf ? 'same' : null;
+    // the same nutrient twice at different amounts can be two forms ("Vitamin E (as d-alpha ...)", "(as mixed ...)")
+    return (sk || sn) && sf ? 'differs' : null;
+  };
+  const score = z => (z.check ? 0 : 2) + (isKnown(key(z)) ? 1 : 0) + (typeof z.dv === 'number' && !dvCheck(z) ? 1 : 0) - junk(z.name) * 0.5;
+  const out = a.ingredients.map(i => ({ ...i })), used = new Set(), seen2 = new Set();
+  // rows of the second part go after the last shared row before them; rows before its first shared row go before that
+  let at = null, early = [];
+  for (const y of b.ingredients) {
+    let hit = -1, how = null;
+    for (let i = 0; i < out.length && hit < 0; i++) if (!used.has(out[i]) && (how = match(out[i], y))) hit = i;
+    if (hit < 0) { const z = { ...y }; used.add(z); if (at == null) early.push(z); else out.splice(++at, 0, z); continue; }
+    if (at == null) { out.splice(hit, 0, ...early); hit += early.length; early = []; }
+    const x = out[hit], pick = score(y) > score(x) ? { ...y } : { ...x }, other = pick === x ? y : x;
+    if (pick.dv == null && other.dv != null) pick.dv = other.dv;
+    if (!pick.detail && other.detail) pick.detail = other.detail;
+    if (how === 'differs') {
+      Object.assign(pick, { check: `The two photos read this differently (${fmtNum(+x.amount)} ${x.unit} and ${fmtNum(+y.amount)} ${y.unit}). Check the label.` });
+      delete pick.fix; delete pick.orig;
+    }
+    out[hit] = pick; used.add(pick); seen2.add(pick); at = hit;
+  }
+  out.push(...early);
+  // A row cut off at the edge of a photo (the label curving away) can leave a scrap like "is 90 mcg": drop rows with
+  // no real word in the name that the other part didn't confirm.
+  const scrap = z => !seen2.has(z) && !isKnown(key(z)) && !/[a-z]{3}/i.test(stripName(z.name));
+  const r = { ...a, ingredients: out.filter(z => !scrap(z)) };
+  for (const k of ['servingsPerContainer', 'stock']) if (r[k] == null && b[k] != null) r[k] = b[k];
+  if (!a.servingsPerContainer && b.servingsPerContainer) { r.servingSize = b.servingSize; r.form = b.form; }
+  r.text = [a.text, b.text].filter(Boolean).join('\n\n');
+  r.shared = (a.shared || 0) + seen2.size; // rows seen in both parts
+  r.name = guessName(r.ingredients);
   return r;
 }
 

@@ -317,3 +317,5 @@ body.sheet-open #toast { bottom: calc(var(--sab) + 92px); }
 .scan.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .scan.three .tile { min-height: 0; padding: 12px 10px 10px; gap: 6px; }
 .scan.three .tile .ic { width: 34px; height: 34px; }
+.st-more { margin: 2px 0 8px; }
+.st-more[hidden] { display: none; }

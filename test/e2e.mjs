@@ -9,6 +9,8 @@ const { chromium, devices } = pw;
 const SHOTS = process.env.SHOTS || '/tmp/shots';
 const FIXTURE = new URL('./fixtures/label1-photo.jpg', import.meta.url).pathname; // Supplement Facts panel
 const FRONT = new URL('./fixtures/front-d3k2.jpg', import.meta.url).pathname; // front of the same (fictional) bottle
+// A made-up two-column Supplement Facts panel that wraps around a bottle, in two overlapping photos (fixtures/src/wrap*)
+const WRAP = ['wrap-part1.jpg', 'wrap-part2.jpg'].map(f => new URL('./fixtures/' + f, import.meta.url).pathname);
 fs.mkdirSync(SHOTS, { recursive: true });
 
 const BASE = process.env.BASE || 'http://localhost:8080/';
@@ -237,6 +239,41 @@ await step('scan label: front + Supplement Facts (on-device OCR)', async () => {
   const s = await page.evaluate(async () => { const s = window.__supps.S.supps.at(-1); const k = await window.__supps.store.photos.keys(); return { face: /^data:image\/jpeg/.test(s.face || ''), hasFront: s.hasFront, hasPhoto: s.hasPhoto, keys: k.filter(x => x.startsWith(s.id)).length, icon: !!document.querySelector(`#sl .row[data-id="${s.id}"] .av.img img`) }; });
   if (!s.face || !s.hasFront || !s.hasPhoto || s.keys !== 2 || !s.icon) throw new Error(JSON.stringify(s));
   await shot(page, '23c-supps-icons');
+});
+await step('scan: a label that wraps around the bottle, in two photos, each row once', async () => {
+  await openScan();
+  const t0 = Date.now();
+  await pick('.slot[data-k=facts] [data-lib]', WRAP[0]);
+  await pick('.slot[data-k=more] [data-lib]', WRAP[1]);
+  await page.waitForFunction(() => document.querySelectorAll('.slot .sl-t span.ok, .slot .sl-t span.warn').length === 2, null, { timeout: 120000 });
+  console.log('     both parts read in', Date.now() - t0, 'ms');
+  await shot(page, '23d-wrap-slots');
+  await tap('#sc-go'); await page.waitForSelector('#s-save', { timeout: 60000 });
+  const toastT = await page.locator('#toast').innerText();
+  const names = await page.$$eval('.irw [data-f=name]', r => r.map(i => i.value.replace(/\s*\(.*$/, '')));
+  console.log('     ' + toastT + '\n     ' + names.join(', '));
+  const want = ['Vitamin A', 'Vitamin C', 'Vitamin D3', 'Vitamin E', 'Thiamin', 'Riboflavin', 'Niacin', 'Vitamin B6', 'Vitamin B12', 'Biotin', 'Zinc', 'Selenium', 'Copper', 'Manganese'];
+  if (names.length !== want.length || want.some((w, i) => !names[i].startsWith(w))) throw new Error('rows: ' + names.join(', '));
+  if (await page.locator('.pht img').count() !== 2) throw new Error('photos ' + await page.locator('.pht img').count());
+  await shot(page, '23e-wrap-review');
+  await page.fill('#s-name', 'Two-photo multi'); await tap('#s-save'); await page.waitForTimeout(300);
+  const s = await page.evaluate(async () => { const s = window.__supps.S.supps.at(-1); const k = await window.__supps.store.photos.keys(); return { hasPhoto: s.hasPhoto, hasFacts2: s.hasFacts2, keys: k.filter(x => x.startsWith(s.id)).sort(), id: s.id }; });
+  if (!s.hasPhoto || !s.hasFacts2 || s.keys.join() !== [s.id, s.id + ':facts2'].join()) throw new Error(JSON.stringify(s));
+});
+await step('Scan Text in two parts: the rest of the label, shared rows once', async () => {
+  await tap('#tabs [data-tab=supps]'); await tap('#b-add'); await page.waitForSelector('#a-text');
+  if (await page.locator('#dialog').count()) await page.locator('#dialog [data-i="1"]').tap();
+  const H = 'Supplement Facts\nServing Size 1 Tablet\nServings Per Container 90\nAmount Per Serving % Daily Value\n';
+  await page.locator('#a-text').tap(); await page.fill('#a-text', H + 'Vitamin C (as ascorbic acid) 250 mg 278%\nVitamin D3 (as cholecalciferol) 25 mcg 125%\nZinc (as zinc picolinate) 11 mg 100%');
+  await page.waitForSelector('#a-more:not([hidden])'); await tap('#a-more');
+  const mid = await page.locator('#a-found').innerText(); if (!/First part saved/.test(mid)) throw new Error('after part 1: ' + mid);
+  await page.fill('#a-text', 'Zinc (as zinc picolinate) 11 mg 100%\nSelenium (as selenomethionine) 55 mcg 100%\nCopper (as copper glycinate) 0.9 mg 100%');
+  await page.waitForFunction(() => /Found 5 ingredients/.test(document.querySelector('#a-found').textContent));
+  const f = await page.locator('#a-found').innerText(); if (!/1 row seen twice, kept once/.test(f)) throw new Error(f);
+  await page.locator('#a-text').blur(); await shot(page, '20b-scantext-two-parts');
+  await tap('#a-go'); await page.waitForSelector('#s-save');
+  const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('rows ' + n);
+  await tap('#sheet [data-close]');
 });
 await step('scan: a Supplement Facts photo in the first slot still reads', async () => {
   await openScan();

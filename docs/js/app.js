@@ -7,7 +7,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.4.0';
+const BUILD = '2.5.0';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -329,7 +329,7 @@ async function removeSample(skipConfirm) {
   if (!skipConfirm && !(await confirmBox('Remove sample data?', `This removes the sample's ${parts.join(', ')}. Anything you added yourself stays.`, 'Remove sample data', true))) return false;
   const { S: out, removed } = C.removeSampleData(S);
   S = out;
-  for (const id of removed) { delete qty[id]; store.photos.del(id); store.photos.del(id + ':front'); }
+  for (const id of removed) { delete qty[id]; store.photos.del(id); store.photos.del(id + ':front'); store.photos.del(id + ':facts2'); }
   activeRoutine = null; orderCache = null;
   save(); closeSheet(); render(); toast('Sample data removed');
   return true;
@@ -634,6 +634,7 @@ async function openAdd() {
       </ol>
       <textarea class="in st-box" id="a-text" rows="5" placeholder="Tap here, tap again, then AutoFill › Scan Text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Supplement Facts text"></textarea>
       <div class="st-found tiny" id="a-found" aria-live="polite"></div>
+      <button class="btn sec sm st-more" id="a-more" hidden>${ic('plus')}Scan the rest of the label</button>
       <button class="btn" id="a-go" disabled>Continue</button>
     </div>
     <p class="tiny muted" style="margin:4px 2px 8px">Other ways</p>
@@ -645,24 +646,41 @@ async function openAdd() {
     <p class="tiny muted" style="margin:0 2px">Labels are read on your phone. Nothing is uploaded.</p>`, {
     onMount: () => {
       // iPhone's Scan Text (Apple's own reader, on the phone) types the label into the box; read it as it arrives.
-      const box = $('#a-text'), found = $('#a-found'), go = $('#a-go');
-      let r = null, t = 0;
+      // A label that wraps around the bottle can be scanned in parts: "Scan the rest" keeps what was read so far and
+      // empties the box for the next part. Rows seen in more than one part are kept once (C.combineLabels).
+      const box = $('#a-text'), found = $('#a-found'), go = $('#a-go'), more = $('#a-more');
+      let r = null, t = 0, parts = [];
       const read = () => {
         const text = box.value;
-        r = text.trim() ? C.parseLabel(text) : null;
+        const cur = text.trim() ? C.parseLabel(text) : null;
+        const all = [...parts.map(p => p.r), cur].filter(x => x && x.ingredients.length);
+        r = all.length ? all.reduce((a, b) => C.combineLabels(a, b)) : null;
         const n = r ? r.ingredients.length : 0, flagged = n ? r.ingredients.filter(i => i.check).length : 0;
+        const both = (r && r.shared) || 0;
         go.disabled = !n;
+        more.hidden = !(cur && cur.ingredients.length);
         found.className = `st-found tiny ${n ? 'ok' : text.trim() ? 'warn' : ''}`;
-        found.innerHTML = !text.trim() ? '' : n
-          ? `✓ Found ${plural(n, 'ingredient')}: ${esc(r.ingredients.slice(0, 6).map(i => i.name.replace(/\s*\(.*$/, '')).join(', '))}${n > 6 ? ', …' : ''}${flagged ? `. <b>${flagged} to check</b>` : ''}`
-          : 'No ingredients found yet. Get the whole Supplement Facts table in the frame, then Insert.';
+        const sofar = parts.length ? `${parts.length === 1 ? 'First part' : `${parts.length} parts`} saved. ` : '';
+        found.innerHTML = !text.trim() && !parts.length ? ''
+          : !text.trim() ? `${sofar}Now tap the box and Scan Text the rest of the label (turn the bottle).`
+          : n && cur && cur.ingredients.length
+            ? `✓ Found ${plural(n, 'ingredient')}${both ? ` (${plural(both, 'row')} seen twice, kept once)` : ''}: ${esc(r.ingredients.slice(0, 6).map(i => i.name.replace(/\s*\(.*$/, '')).join(', '))}${n > 6 ? ', …' : ''}${flagged ? `. <b>${flagged} to check</b>` : ''}`
+            : `${sofar}No ingredients found yet. Get the whole Supplement Facts table in the frame, then Insert.`;
       };
       box.addEventListener('input', () => { clearTimeout(t); t = setTimeout(read, 250); });
+      more.onclick = () => {
+        clearTimeout(t);
+        const cur = box.value.trim() ? C.parseLabel(box.value) : null;
+        if (!cur || !cur.ingredients.length) return;
+        parts.push({ r: cur, text: box.value });
+        box.value = ''; read(); box.focus();
+      };
       go.onclick = () => {
-        read();
+        clearTimeout(t); read();
         if (!r || !r.ingredients.length) return;
         box.blur();
-        editSupp(null, { ...r, name: r.name || '', rawText: box.value, scanned: true });
+        const rawText = [...parts.map(p => p.text), box.value].filter(x => x.trim()).join('\n\n');
+        editSupp(null, { ...r, name: r.name || '', rawText, scanned: true });
         const flagged = r.ingredients.filter(i => i.check).length;
         toast(`Found ${plural(r.ingredients.length, 'ingredient')}.${flagged ? ` ${plural(flagged, 'row')} marked to check.` : ''} Check them, then save.`, null, null, 5000);
       };
@@ -751,13 +769,16 @@ async function readerDetails(err = null) {
     }
   };
 }
-/* Scan: photo 1 = front of the bottle (name, brand, icon), photo 2 = Supplement Facts (ingredients).
+/* Scan: photo 1 = front of the bottle (name, brand, icon), photo 2 = Supplement Facts (ingredients), optional photo 3 =
+   the rest of a Supplement Facts panel that wraps around the bottle (rows seen in both are kept once: C.combineLabels).
    Each photo starts reading as soon as it is taken, so the results are usually ready by the time you tap Continue. */
 function scanSheet() {
   const sl = {
     front: { n: 1, t: 'Front of the bottle', d: 'Name and brand · optional', gen: 0 },
     facts: { n: 2, t: 'Supplement Facts', d: 'Ingredients and amounts', gen: 0 },
+    more: { n: 3, t: 'Rest of the Supplement Facts', d: 'Optional · if the list wraps around the bottle', gen: 0 },
   };
+  const KS = ['front', 'facts', 'more'];
   let closed = false, going = false;
   const ocrP = import('./ocr.js');
   ocrP.catch(() => {}); // handled where it's used
@@ -783,16 +804,16 @@ function scanSheet() {
   const paint = () => {
     const box = $('#sc-slots'), go = $('#sc-go');
     if (!box || closed) return;
-    box.innerHTML = slotHtml('front') + slotHtml('facts');
+    box.innerHTML = KS.map(slotHtml).join('');
     // When the reader can't help with the Supplement Facts, offer Live Text (it keeps the photos).
-    const f = sl.facts, readerDown = [sl.front, f].some(x => x.err && x.err.step !== 'photo');
+    const f = sl.facts, readerDown = KS.some(k => sl[k].err && sl[k].err.step !== 'photo');
     $('#sc-alt').innerHTML = f.err || (f.res && !f.res.ingredients.length) ? `<div class="notice sc-alt"><span>${readerDown
       ? 'You can still add this bottle: copy the Supplement Facts with Live Text and paste them, or tap Continue and type them in.'
       : 'Live Text often reads labels better: copy the Supplement Facts and paste them.'}</span><button class="btn sec sm" id="sc-lt" ${going ? 'disabled' : ''}>${ic('paste')}Paste</button></div>` : '';
-    const any = sl.front.file || sl.facts.file;
+    const any = KS.some(k => sl[k].file), noFacts = !sl.facts.file && !sl.more.file;
     go.disabled = !any || going;
-    go.className = 'btn' + (any && !sl.facts.file ? ' sec' : '');
-    go.textContent = going ? 'Reading labels…' : any && !sl.facts.file ? 'Continue without Supplement Facts' : 'Continue';
+    go.className = 'btn' + (any && noFacts ? ' sec' : '');
+    go.textContent = going ? 'Reading labels…' : any && noFacts ? 'Continue without Supplement Facts' : 'Continue';
   };
   const progress = k => (p, msg) => {
     const s = sl[k]; s.p = p; if (msg) s.msg = msg;
@@ -820,26 +841,35 @@ function scanSheet() {
     if (going) return;
     going = true; paint();
     try {
-      await Promise.all([sl.front.job, sl.facts.job].map(j => j && j.catch(() => {})));
+      await Promise.all(KS.map(k => sl[k].job && sl[k].job.catch(() => {})));
       const ocr = await ocrP.catch(() => null);
       const keep = (s, face) => (s.file && ocr ? ocr.photoOnly(s.file, face).catch(() => null) : null);
       const front = sl.front.res || await keep(sl.front, true);
-      const facts = sl.facts.res ? sl.facts.res.photo : (await keep(sl.facts, false))?.photo;
+      const pic = async k => (sl[k].res ? sl[k].res.photo : (await keep(sl[k], false))?.photo);
+      const facts = await pic('facts'), more = await pic('more');
       if (closed) return;
       const extra = front ? addFront({}, front, true) : {};
-      if (facts) extra.photoBlob = facts;
+      if (facts || more) extra.photoBlob = facts || more;
+      if (facts && more) extra.photo2Blob = more;
       pasteSheet(extra);
     } finally { going = false; paint(); }
   };
   const go = async () => {
-    if (going || (!sl.front.file && !sl.facts.file)) return;
+    if (going || !KS.some(k => sl[k].file)) return;
     going = true; paint();
     try {
-      await Promise.all([sl.front.job, sl.facts.job].map(j => j && j.catch(() => {})));
+      await Promise.all(KS.map(k => sl[k].job && sl[k].job.catch(() => {})));
       if (closed) return;
       const ocr = await ocrP.catch(() => null);
       if (!ocr) return finish(null, null); // the reader's code didn't load: carry on without it
-      let front = sl.front.res, facts = sl.facts.res;
+      // The two Supplement Facts photos together, each row once.
+      let front = sl.front.res, facts = sl.facts.res, more = sl.more.res, both = 0, photo2 = null;
+      if (sl.facts.file && sl.more.file) photo2 = more ? more.photo : (await ocr.photoOnly(sl.more.file).catch(() => null))?.photo || null;
+      if (facts && more) {
+        const c = C.combineLabels(facts, more);
+        both = c.shared || 0;
+        facts = { ...c, photo: facts.photo };
+      } else if (!facts && more) facts = more;
       if (front && (front.parsed.ingredients.length >= 2 || C.looksLikeFacts(front.text)) && !(facts && facts.ingredients.length)) {
         // A Supplement Facts panel in the first slot (or the two photos swapped): read it properly as the label.
         const r = await ocr.readLabel(sl.front.file, progress('front')).catch(() => null);
@@ -854,11 +884,12 @@ function scanSheet() {
         if (!facts && sl.facts.file) facts = await ocr.photoOnly(sl.facts.file).then(r => ({ photo: r.photo, ingredients: [], text: '', failed: true })).catch(() => null);
       }
       if (closed) return;
-      finish(front, facts);
+      finish(front, facts, photo2, both);
     } finally { going = false; paint(); }
   };
-  const finish = (front, facts) => {
+  const finish = (front, facts, photo2 = null, both = 0) => {
     const draft = { scanned: true };
+    if (photo2) draft.photo2Blob = photo2;
     if (facts) Object.assign(draft, facts, { photoBlob: facts.photo, rawText: facts.text });
     else if (front && front.parsed.ingredients.length) {
       const p = front.parsed;
@@ -868,7 +899,7 @@ function scanSheet() {
     if (front) addFront(draft, front, !facts);
     const ings = draft.ingredients || [], n = ings.length, flagged = ings.filter(i => i.check).length;
     editSupp(null, draft);
-    toast(n ? `Found ${plural(n, 'ingredient')}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.`
+    toast(n ? `Found ${plural(n, 'ingredient')}${both ? ` (${plural(both, 'row')} in both photos, kept once)` : ''}${flagged ? ` · ${flagged} to check` : ''}. Compare with the label, then save.`
       : facts?.failed || (facts && !n) ? 'Couldn’t read the ingredients. Try Paste text (Live Text) or type them in.'
         : 'Add the ingredients from the Supplement Facts, then save.', null, null, 6000);
   };
@@ -891,9 +922,9 @@ function scanSheet() {
   });
 }
 function pasteSheet(extra = {}) {
-  const kept = (extra.frontBlob ? 1 : 0) + (extra.photoBlob ? 1 : 0);
+  const kept = (extra.frontBlob ? 1 : 0) + (extra.photoBlob ? 1 : 0) + (extra.photo2Blob ? 1 : 0);
   sheet('Paste label text', `
-    ${kept ? `<p class="tiny muted" style="margin:0 2px 8px">${kept === 2 ? 'Both photos' : 'Your photo'}${extra.name ? ` and the name ${esc(extra.name)}` : ''} will be kept with this supplement.</p>` : ''}
+    ${kept ? `<p class="tiny muted" style="margin:0 2px 8px">${kept === 3 ? 'All three photos' : kept === 2 ? 'Both photos' : 'Your photo'}${extra.name ? ` and the name ${esc(extra.name)}` : ''} will be kept with this supplement.</p>` : ''}
     <div class="card small" style="margin-bottom:10px"><b>Use your iPhone camera (most accurate)</b>
       <ol class="muted" style="margin:6px 0 0;padding-left:18px;line-height:1.45"><li>Tap the box below, then tap it <b>again</b> to open the menu.</li><li>Tap <b>AutoFill</b>, then <b>Scan Text</b>.</li><li>Point the camera at the <b>Supplement Facts</b>. When the text is highlighted, tap <b>Insert</b>.</li></ol>
       <div class="muted" style="margin-top:6px">Or copy the text with Live Text in the Camera or Photos app, then tap <b>Paste</b>.</div></div>
@@ -912,8 +943,9 @@ function editSupp(s, draft = {}) {
   const d = s ? JSON.parse(JSON.stringify({ name: s.name, brand: s.brand || '', form: s.form, servingSize: s.servingSize, ingredients: s.ingredients, stock: s.stock ?? '', notes: s.notes || '' }))
     : { name: draft.name || '', brand: draft.brand || '', form: draft.form || 'capsule', servingSize: draft.servingSize || 1, ingredients: (draft.ingredients || []).map(i => ({ ...i })), stock: draft.stock ?? '', notes: '' };
   if (!d.ingredients.length) d.ingredients.push({ name: '', amount: '', unit: 'mg' });
-  // Two photos: the front of the bottle (also gives the list icon) and the Supplement Facts panel.
-  const ph = { front: { blob: draft.frontBlob || null }, facts: { blob: draft.photoBlob || null } };
+  // Photos: the front of the bottle (also gives the list icon), the Supplement Facts panel, and the rest of the panel
+  // when it wraps around the bottle (shown only when there is one).
+  const ph = { front: { blob: draft.frontBlob || null }, facts: { blob: draft.photoBlob || null }, facts2: { blob: draft.photo2Blob || null } };
   for (const k in ph) ph[k].url = ph[k].blob ? URL.createObjectURL(ph[k].blob) : null;
   let face = draft.face || null;
   const ideas = draft.ideas || null;
@@ -926,8 +958,8 @@ function editSupp(s, draft = {}) {
       ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
       ${i.detail ? `<div class="idet">${esc(i.detail.length > 120 ? i.detail.slice(0, 117) + '…' : i.detail)}</div>` : ''}</div>`;
   };
-  const thumbs = () => ['front', 'facts'].map(k => {
-    const p = ph[k], what = k === 'front' ? 'front of the bottle' : 'Supplement Facts';
+  const thumbs = () => ['front', 'facts', 'facts2'].filter(k => k !== 'facts2' || ph[k].url).map(k => {
+    const p = ph[k], what = k === 'front' ? 'front of the bottle' : k === 'facts2' ? 'rest of the Supplement Facts' : 'Supplement Facts';
     return p.url ? `<button class="pht" data-ph="${k}" aria-label="Photo of the ${what}"><img src="${p.url}" alt=""></button>`
       : `<button class="pht add" data-ph="${k}" aria-label="Add a photo of the ${what}">${ic('camera')}<span>${k === 'front' ? 'Front' : 'Facts'}</span></button>`;
   }).join('');
@@ -978,13 +1010,13 @@ function editSupp(s, draft = {}) {
       const phs = $('#s-phs');
       const redrawChips = () => { const n = $('#s-name').value, b = $('#s-brand').value; $('#s-in-name').innerHTML = chips('name', n, b); $('#s-in-brand').innerHTML = chips('brand', n, b); };
       $('.sp-top', sh).addEventListener('click', e => { const c = e.target.closest('[data-idea]'); if (!c) return; $(c.dataset.idea === 'name' ? '#s-name' : '#s-brand').value = c.textContent; redrawChips(); });
-      const photoKey = k => k === 'front' ? s.id + ':front' : s.id;
+      const photoKey = k => k === 'front' ? s.id + ':front' : k === 'facts2' ? s.id + ':facts2' : s.id;
       const addPhoto = k => pickPhoto('#f-lib', async f => {
         try {
           const r = await (await import('./ocr.js')).photoOnly(f, k === 'front');
           if (!isNew) {
             await store.photos.put(photoKey(k), r.photo);
-            if (k === 'front') Object.assign(s, { hasFront: true, face: r.face }); else s.hasPhoto = true;
+            if (k === 'front') Object.assign(s, { hasFront: true, face: r.face }); else if (k === 'facts2') s.hasFacts2 = true; else s.hasPhoto = true;
             save(); render();
           }
           if (k === 'front') face = r.face;
@@ -996,7 +1028,7 @@ function editSupp(s, draft = {}) {
       });
       phs.onclick = e => { const b = e.target.closest('[data-ph]'); if (!b) return; const k = b.dataset.ph; if (ph[k].url) showPhoto(ph[k].url, () => addPhoto(k)); else addPhoto(k); };
       if (!isNew) {
-        for (const k of ['front', 'facts']) if ((k === 'front' ? s.hasFront : s.hasPhoto) && !ph[k].url) store.photos.get(photoKey(k)).then(b => {
+        for (const k of ['front', 'facts', 'facts2']) if ((k === 'front' ? s.hasFront : k === 'facts2' ? s.hasFacts2 : s.hasPhoto) && !ph[k].url) store.photos.get(photoKey(k)).then(b => {
           if (!b || !phs.isConnected || ph[k].url) return;
           ph[k] = { blob: b, url: URL.createObjectURL(b) }; phs.innerHTML = thumbs();
         }).catch(() => {});
@@ -1015,7 +1047,8 @@ function editSupp(s, draft = {}) {
         if (isNew || String(obj.stock) !== String(s.stock ?? '')) obj.stockAt = Date.now();
         if (isNew) {
           const id = C.uid();
-          S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!ph.facts.blob, ...(ph.front.blob ? { hasFront: true, face } : {}) });
+          S.supps.push({ id, created: Date.now(), ...obj, ingredients: ings, hasPhoto: !!ph.facts.blob, ...(ph.front.blob ? { hasFront: true, face } : {}), ...(ph.facts2.blob ? { hasFacts2: true } : {}) });
+          if (ph.facts2.blob) store.photos.put(id + ':facts2', ph.facts2.blob).catch(() => {});
           if (ph.facts.blob) store.photos.put(id, ph.facts.blob).catch(() => {});
           if (ph.front.blob) store.photos.put(id + ':front', ph.front.blob).catch(() => {});
         } else {
@@ -1056,7 +1089,7 @@ async function deleteSupp(s) {
   for (const r of S.routines) delete r.items[s.id];
   S.routines = S.routines.filter(r => Object.keys(r.items).length);
   delete qty[s.id];
-  store.photos.del(s.id); store.photos.del(s.id + ':front');
+  store.photos.del(s.id); store.photos.del(s.id + ':front'); store.photos.del(s.id + ':facts2');
   save(); closeSheet(); render(); toast(`${s.name} deleted`);
 }
 
