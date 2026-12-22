@@ -371,7 +371,7 @@ export function normalizeOcrText(text, ocr = false) {
 
 /* Text that arrives as one long line (Scan Text into a one-line box, or a pasted run) gets one row per line, so
    "… % Daily Value Vitamin C 250 mg 278% Niacin 10 mg 63% …" reads like the printed table. */
-const ROW_END = new RegExp(`(${NUM}\\s*${UNIT}(?![a-z0-9])(?:\\s*(?:<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%)?(?:\\s*[*†‡]+)*(?:\\s*\\((?:as|from)\\s[^)]*\\))?)\\s+(?=[A-Z])`, 'g');
+const ROW_END = new RegExp(`(${NUM}\\s*${UNIT}(?![a-z0-9])(?:\\s*(?:<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%)?(?:\\s*[*†‡][\\s*†‡]*)?(?:\\s*\\((?:as|from)\\s[^)]*\\))?)\\s+(?=[A-Z])`, 'g');
 function splitRuns(t) {
   return t.split('\n').map(l => [...l.matchAll(AMT_RE)].filter(m => realUnit(m[2])).length < 3 ? l : l
     .replace(/\s+(?=(?:supplement|nutrition)\s+facts|serving\s+size|servings?\s+per|amount\s+per|%\s*daily\s+value|\*+\s*daily\s+value|percent\s+daily|other\s+ingredients)/gi, '\n')

@@ -47,3 +47,8 @@ test('totals: units add up only with the same unit', () => {
   assert.deepEqual(got, ['Nattokinase 100 mg', 'Nattokinase 2,000 FU', 'Serrapeptase 80,000 SPU']);
   assert.match(C.csvRegimen(S, st), /60000,SPU/);
 });
+test('a long run of asterisks does not hang the reader', () => {
+  const t0 = Date.now();
+  C.parseLabel(HEAD + 'Zinc 11 mg Copper 1 mg Iron 5 mg ' + '*'.repeat(300) + ' x');
+  assert.ok(Date.now() - t0 < 1000);
+});
