@@ -7,7 +7,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.5.2';
+const BUILD = '2.5.3';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -941,7 +941,8 @@ function pasteSheet(extra = {}) {
   });
 }
 const FORM_LIST = Object.keys(C.FORMS);
-const NUTRIENT_NAMES = [...Object.keys(NUTRIENTS).filter(k => !NUTRIENTS[k].macro), 'Omega-3 (total)', 'EPA', 'DHA', 'Fish oil', 'CoQ10', 'Melatonin', 'L-Theanine', 'Ashwagandha', 'Turmeric', 'Curcumin', 'Creatine', 'Collagen', 'Probiotics', 'Lutein', 'Glycine', 'NAC', 'Alpha-lipoic acid', 'Quercetin', 'Elderberry', 'Berberine', 'Inositol'];
+const NUTRIENT_NAMES = [...Object.keys(NUTRIENTS).filter(k => !NUTRIENTS[k].macro), 'Omega-3 (total)', 'EPA', 'DHA', 'Fish oil', 'CoQ10', 'Melatonin', 'L-Theanine', 'Ashwagandha', 'Turmeric', 'Curcumin', 'Creatine', 'Collagen', 'Probiotics', 'Lutein', 'Glycine', 'NAC', 'Alpha-lipoic acid', 'Quercetin', 'Elderberry', 'Berberine', 'Inositol', 'Serrapeptase', 'Nattokinase', 'Bromelain', 'Papain', 'Amylase', 'Protease', 'Lipase', 'Lactase', 'Cellulase'];
+const OTHER_UNIT = '__other';
 function editSupp(s, draft = {}) {
   const isNew = !s;
   const d = s ? JSON.parse(JSON.stringify({ name: s.name, brand: s.brand || '', form: s.form, servingSize: s.servingSize, ingredients: s.ingredients, stock: s.stock ?? '', notes: s.notes || '' }))
@@ -955,13 +956,16 @@ function editSupp(s, draft = {}) {
   const ideas = draft.ideas || null;
   const rawText = draft.rawText || '';
   const ingRow = (i, idx) => {
-    const u = C.normUnit(i.unit), units = [...new Set([...C.UNIT_CHOICES, u])];
+    const u = C.normUnit(i.unit), listed = [...C.UNIT_CHOICES, ...C.ENZYME_UNITS].includes(u);
     const key = i.name ? C.canonKey(i.name, i.unit) : '';
     // "Magnesium Malate 1,500 mg" under "Magnesium (as magnesium malate) 225 mg": the compound's weight, not more magnesium
     const compound = !!i.name && C.compoundRows(d.ingredients).has(i);
+    const opt = x => `<option value="${esc(x)}" ${x === u ? 'selected' : ''}>${esc(x)}</option>`;
+    // an enzyme entered as a weight: its label almost certainly says SPU or FU
+    const usual = i.name && +i.amount >= 1000 && /^(mg|mcg|g)$/.test(u) ? C.usualUnit(i.name) : null;
     const known = key && NUTRIENTS[key] && !NUTRIENTS[key].macro;
-    return `<div class="irw" data-i="${idx}"><div class="ir ${i.check ? 'chk' : ''}"><input data-f="name" value="${esc(i.name)}" placeholder="Ingredient" list="nutrients" autocomplete="off" aria-label="Ingredient name"><input data-f="amount" inputmode="decimal" value="${esc(i.amount)}" placeholder="0" aria-label="Amount"><select data-f="unit" aria-label="Unit">${units.map(x => `<option ${x === u ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select><button class="x" data-del aria-label="Remove">×</button></div>
-      ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : compound ? `<div class="ikey">whole compound’s weight · not added to ${esc(key)} (the row above is the ${esc(key.toLowerCase())} in it)</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
+    return `<div class="irw" data-i="${idx}"><div class="ir ${i.check ? 'chk' : ''}"><input data-f="name" value="${esc(i.name)}" placeholder="Ingredient" list="nutrients" autocomplete="off" aria-label="Ingredient name"><input data-f="amount" inputmode="decimal" value="${esc(i.amount)}" placeholder="0" aria-label="Amount"><select data-f="unit" aria-label="Unit">${listed ? '' : opt(u)}${C.UNIT_CHOICES.map(opt).join('')}<optgroup label="Enzyme units">${C.ENZYME_UNITS.map(opt).join('')}</optgroup><option value="${OTHER_UNIT}">Other…</option></select><button class="x" data-del aria-label="Remove">×</button></div>
+      ${i.check ? `<div class="ihint">${esc(i.check)}${i.fix != null ? `<button data-fix="${idx}">Use ${fmtNum(i.fix)}</button>` : ''}${i.orig != null ? `<button data-undo="${idx}">Undo</button>` : ''}</div>` : usual ? `<div class="ihint">${esc(key)} is usually measured in ${usual}, not ${esc(u)}. Check the label.<button data-unit="${idx}" data-u="${usual}">Use ${usual}</button></div>` : compound ? `<div class="ikey">whole compound’s weight · not added to ${esc(key)} (the row above is the ${esc(key.toLowerCase())} in it)</div>` : known && key !== i.name ? `<div class="ikey">counts as ${esc(key)}${typeof i.dv === 'number' ? ` · label ${fmtNum(i.dv)}% DV` : ''}</div>` : ''}
       ${i.detail ? `<div class="idet">${esc(i.detail.length > 120 ? i.detail.slice(0, 117) + '…' : i.detail)}</div>` : ''}</div>`;
   };
   const thumbs = () => ['front', 'facts', 'facts2'].filter(k => k !== 'facts2' || ph[k].url).map(k => {
@@ -999,18 +1003,27 @@ function editSupp(s, draft = {}) {
     onClose: () => setTimeout(() => { for (const k in ph) if (ph[k].url) URL.revokeObjectURL(ph[k].url); }, 1000),
     onMount: sh => {
       const tb = $('#s-ing');
-      const sync = () => { d.ingredients = $$('.irw', tb).map(r => { const i = d.ingredients[+r.dataset.i] || {}; const name = $('[data-f=name]', r).value.trim(), amount = $('[data-f=amount]', r).value.trim().replace(',', '.'), unit = $('[data-f=unit]', r).value; const changed = name !== i.name || String(amount) !== String(i.amount) || unit !== C.normUnit(i.unit); return changed ? { name, amount, unit, detail: i.detail } : i; }); };
+      const sync = () => { d.ingredients = $$('.irw', tb).map(r => { const i = d.ingredients[+r.dataset.i] || {}; const name = $('[data-f=name]', r).value.trim(), amount = $('[data-f=amount]', r).value.trim().replace(',', '.'), unit = C.normUnit($('[data-f=unit]', r).value); const changed = name !== i.name || String(amount) !== String(i.amount) || unit !== C.normUnit(i.unit); return changed ? { name, amount, unit, detail: i.detail } : i; }); };
       const redraw = () => { tb.innerHTML = d.ingredients.map(ingRow).join(''); explain(); };
       const explain = () => { const f = $('#s-form').value, ss = parseFloat($('#s-ss').value) || 1; $('#s-explain').textContent = `Logging counts single ${formWord(f, 2)}. ${ss !== 1 ? `One ${formWord(f, 1)} = 1/${fmtNum(ss)} of the amounts above.` : 'One ' + formWord(f, 1) + ' = the amounts above.'}`; };
       explain();
       $('#s-form').onchange = explain; $('#s-ss').oninput = explain;
       tb.addEventListener('click', e => {
-        const del = e.target.closest('[data-del]'), fix = e.target.closest('[data-fix]'), undo = e.target.closest('[data-undo]');
+        const del = e.target.closest('[data-del]'), fix = e.target.closest('[data-fix]'), undo = e.target.closest('[data-undo]'), useUnit = e.target.closest('[data-unit]');
         if (del) { sync(); d.ingredients.splice(+del.closest('.irw').dataset.i, 1); if (!d.ingredients.length) d.ingredients.push({ name: '', amount: '', unit: 'mg' }); redraw(); }
         if (fix) { sync(); const i = d.ingredients[+fix.dataset.fix]; i.amount = i.fix; delete i.fix; delete i.check; redraw(); }
         if (undo) { sync(); const i = d.ingredients[+undo.dataset.undo]; i.amount = i.orig; delete i.orig; delete i.check; redraw(); }
+        if (useUnit) { sync(); const i = d.ingredients[+useUnit.dataset.unit]; i.unit = useUnit.dataset.u; redraw(); }
       });
-      tb.addEventListener('change', e => { if (e.target.matches('[data-f=name]')) { sync(); const idx = +e.target.closest('.irw').dataset.i; const keep = document.activeElement; redraw(); void keep; const next = $$('.irw', tb)[idx]; if (next) $('[data-f=amount]', next).focus(); } });
+      // "Other…": the picker becomes a box, for a unit that isn't in the list
+      tb.addEventListener('change', e => {
+        if (!e.target.matches('select[data-f=unit]') || e.target.value !== OTHER_UNIT) return;
+        const box = document.createElement('input');
+        Object.assign(box, { placeholder: 'unit', maxLength: 12, autocomplete: 'off' });
+        box.dataset.f = 'unit'; box.setAttribute('aria-label', 'Unit, as printed'); box.setAttribute('autocapitalize', 'off');
+        e.target.replaceWith(box); box.focus();
+      });
+      tb.addEventListener('change', e => { if (e.target.matches('[data-f=name]')) { sync(); const idx = +e.target.closest('.irw').dataset.i, row = d.ingredients[idx]; if (row.name && row.amount === '' && row.unit === 'mg' && C.usualUnit(row.name)) row.unit = C.usualUnit(row.name); const keep = document.activeElement; redraw(); void keep; const next = $$('.irw', tb)[idx]; if (next) $('[data-f=amount]', next).focus(); } });
       $('#s-addi').onclick = () => { sync(); d.ingredients.push({ name: '', amount: '', unit: 'mg' }); redraw(); $$('.irw:last-child [data-f=name]', tb)[0].focus(); };
       if ($('#s-reparse')) $('#s-reparse').onclick = () => { const r = C.parseLabel($('#s-raw').value); if (!r.ingredients.length) return toast('No ingredients found in that text'); d.ingredients = r.ingredients; redraw(); $('#s-ss').value = r.servingSize; if (r.form) $('#s-form').value = r.form; if (!$('#s-name').value.trim()) $('#s-name').value = r.name; toast(`Read ${plural(r.ingredients.length, 'ingredient')}`); };
       const phs = $('#s-phs');
@@ -1047,6 +1060,8 @@ function editSupp(s, draft = {}) {
         if (!name) { $('#s-name').focus(); return toast('Give it a name'); }
         const bad = d.ingredients.filter(i => (i.name && (i.amount === '' || !isFinite(parseFloat(i.amount)))) || (!i.name && i.amount !== '' && i.amount != null));
         if (bad.length) return toast('Each ingredient needs a name and an amount');
+        const noUnit = $$('input[data-f=unit]', tb).find(x => !x.value.trim() && $('[data-f=name]', x.closest('.irw')).value.trim());
+        if (noUnit) { noUnit.focus(); return toast('Type the unit printed on the label'); }
         const ings = d.ingredients.filter(i => i.name && isFinite(parseFloat(i.amount))).map(i => ({ name: i.name, amount: parseFloat(i.amount), unit: C.normUnit(i.unit) }));
         const stockV = $('#s-stock').value.trim();
         const obj = { name, brand: $('#s-brand').value.trim(), form: $('#s-form').value, servingSize: parseFloat($('#s-ss').value.replace(',', '.')) > 0 ? parseFloat($('#s-ss').value.replace(',', '.')) : 1, stock: stockV === '' ? '' : Math.max(0, parseFloat(stockV) || 0), notes: $('#s-notes').value.trim() };
