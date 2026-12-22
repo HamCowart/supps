@@ -319,7 +319,7 @@ function panelImages(base) {
 // A reading that needs no second look: several rows, every name recognised, nearly every row's %DV matching.
 const complete = r => { const g = r.ingredients; return g.length >= 3 && !g.some(i => i.check) && g.filter(i => i.dv != null).length >= g.length * 0.8; };
 
-const AMT = /\d\s*(mg|mcg|meg|iu|g|cfu|m[a-z0-9]?)\b/i;
+const AMT = /\d\s*(mg|mcg|meg|iu|g|cfu|m[a-z0-9]?|[a-z]{1,4}u|hut|fip|units?)\b/i;
 // The reader's lines, without the ones it is unsure of (unless they hold an amount). On a cleaned-up panel
 // (loose) nearly everything is label text, so only real noise is dropped.
 function textFrom(data, loose = false) {
