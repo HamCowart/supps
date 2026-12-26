@@ -3,6 +3,7 @@
   --bg: #f2f2f7; --card: #fff; --fill: #eeeef3; --fill2: #e3e3ea; --ink: #111114; --muted: #5f5f66; --faint: #7a7a81;
   --line: rgba(60, 60, 67, .13); --acc: #0b8a7e; --acc-ink: #fff; --acc-soft: #dff3ef; --acc-text: #07695f;
   --warn: #a75a00; --warn-soft: #fff1dc; --bad: #d1242f; --bad-soft: #ffe8e8; --good: #1a7f37;
+  --med: #3d5fc4; --med-ink: #fff; --med-soft: #e6ecfd; --med-sel: #cdd9fb;
   --shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 2px 10px rgba(0, 0, 0, .04);
   --r: 16px; --sat: env(safe-area-inset-top, 0px); --sab: env(safe-area-inset-bottom, 0px);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -12,6 +13,7 @@
     --bg: #000; --card: #1c1c1e; --fill: #2c2c2e; --fill2: #3a3a3c; --ink: #f2f2f7; --muted: #9a9aa1; --faint: #8e8e94;
     --line: rgba(84, 84, 88, .55); --acc: #2ec4b0; --acc-ink: #00201c; --acc-soft: #0d322d; --acc-text: #5fe0cd;
     --warn: #ffb340; --warn-soft: #3a2a0c; --bad: #ff6961; --bad-soft: #3b1515; --good: #4cd964; --shadow: none;
+    --med: #8ea8ff; --med-ink: #0a1433; --med-soft: #172144; --med-sel: #26366e;
   }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; min-width: 0; }
@@ -32,7 +34,7 @@ svg.i { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-widt
 #dock { padding: 8px 12px 8px; background: var(--bg); border-top: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
 #dock[hidden] { display: none; }
 #tabs { display: flex; border-top: 1px solid var(--line); background: var(--card); background: color-mix(in srgb, var(--card) 88%, transparent); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); padding-bottom: var(--sab); }
-#tabs button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 0 5px; color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: 0; }
+#tabs button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 0 5px; color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: -.02em; }
 #tabs button.on { color: var(--acc); }
 #tabs svg.i { width: 25px; height: 25px; stroke-width: 1.9; }
 
@@ -345,3 +347,17 @@ a.btn { text-decoration: none; }
 .warnt { color: var(--warn); font-weight: 650; }
 .spc b { font-size: 15.5px; } .spc p { margin: 4px 0 0; font-size: 14.5px; } .spc p.tiny { font-size: 13px; } .spc a { color: var(--acc-text); }
 .spc.ask { background: var(--warn-soft); }
+
+/* Medications: blue wherever they appear, always with a label too */
+.list.med, .card.med, .row.med { background: var(--med-soft); }
+.list.med .row.sel, .row.med.sel { background: var(--med-sel); }
+.list.med .plus, .row.med .plus, .btn.med, .pill.med { background: var(--med); color: var(--med-ink); }
+.list.med .minus, .row.med .minus { background: var(--card); }
+.list.med .sub, .list.med .muted { color: var(--ink); }
+.av.med { background: var(--med); color: var(--med-ink); } .av.med svg.i { width: 21px; height: 21px; }
+.med-h { color: var(--med); } .med-h + .list + .sec-h { margin-top: 12px; }
+.chips + .med-h { margin-top: 0; }
+.card.med .bar { background: var(--card); } .card.med .bar i { background: var(--med); }
+.tag.med { background: var(--med-soft); color: var(--med); }
+.empty .art.med, .menu .ic.med { background: var(--med-soft); color: var(--med); }
+#tabs button.on[data-tab=meds] { color: var(--med); }

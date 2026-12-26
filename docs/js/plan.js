@@ -1,7 +1,7 @@
-/* Reminders (calendar file) and spacing between medicines and supplements. No DOM, nothing leaves the phone.
+/* Reminders (calendar file) and spacing between medications and supplements. No DOM, nothing leaves the phone.
    The spacing rules are a short list, each taken from the source it links to. They are not a full interaction
    checker, and the app says so wherever it shows them. */
-import { perUnit, pad, fmtClock, startOfDay, addDays } from './core.js';
+import { perUnit, pad, fmtClock, startOfDay, addDays, dayKey } from './core.js';
 
 /* ---------------------------------------------------------------- reminders */
 export const validTime = t => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t || ''));
@@ -40,7 +40,7 @@ export function parseRemindersHash(hash) {
   } catch (e) { return null; }
 }
 
-/* --------------------------------------------------------------- medicines */
+/* --------------------------------------------------------------- medications */
 const SRC = {
   thyroid: ['Levothyroxine label (DailyMed)', 'https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=2704cdb8-72a4-45cd-b718-d9723a284506'],
   cipro: ['Ciprofloxacin label (DailyMed)', 'https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=e659af2b-b240-4afe-894e-962ae9c3d87f'],
@@ -56,8 +56,8 @@ const SRC = {
   natto: ['Memorial Sloan Kettering: Nattokinase', 'https://www.mskcc.org/cancer-care/integrative-medicine/herbs/nattokinase'],
 };
 /* names: matched as whole words in what the person types.
-   rules: with = ingredient keys; after = hours to wait after the medicine before taking the supplement;
-   before = hours the supplement must come before the medicine. A rule with `ask` has no safe gap: it is a question
+   rules: with = ingredient keys; after = hours to wait after the medication before taking the supplement;
+   before = hours the supplement must come before the medication. A rule with `ask` has no safe gap: it is a question
    for the prescriber or pharmacist. Where a source gives a range, the longer gap is used. */
 export const MED_CLASSES = {
   thyroid: { names: ['levothyroxine', 'synthroid', 'levoxyl', 'unithroid', 'euthyrox', 'tirosint', 'levo-t'], rules: [
@@ -94,10 +94,10 @@ export function medClass(name) {
 export const MED_NAMES = Object.values(MED_CLASSES).flatMap(c => c.names).map(n => n[0].toUpperCase() + n.slice(1)).sort();
 const keysOf = s => new Set(perUnit(s).map(p => p.key));
 
-/* Every rule that applies between the listed medicines and the supplements in use. */
+/* Every rule that applies between the listed medications and the supplements in use. */
 export function medRules(S) {
   const out = [];
-  for (const m of S.meds || []) {
+  for (const m of (S.meds || []).filter(m => !m.archived)) {
     const c = MED_CLASSES[medClass(m.name)];
     if (!c) continue;
     for (const r of c.rules) {
@@ -107,32 +107,51 @@ export function medRules(S) {
   }
   return out;
 }
-const hrs = h => (h === 0.5 ? '30 minutes' : `${h} hour${h === 1 ? '' : 's'}`);
+export const hrs = h => (h === 0.5 ? '30 minutes' : `${h} hour${h === 1 ? '' : 's'}`);
 export function ruleText(r) {
   if (r.ask) return r.ask;
   const n = r.note ? ' ' + r.note : '';
   if (r.after === r.before) return `Keep them at least ${hrs(r.after)} apart.${n}`;
-  if (!r.before) return `Wait at least ${hrs(r.after)} after the medicine.${n}`;
-  if (!r.after) return `Take the medicine at least ${hrs(r.before)} after the supplement.${n}`;
-  return `Take the supplement at least ${hrs(r.after)} after the medicine, or at least ${hrs(r.before)} before it.${n}`;
+  if (!r.before) return `Wait at least ${hrs(r.after)} after the medication.${n}`;
+  if (!r.after) return `Take the medication at least ${hrs(r.before)} after the supplement.${n}`;
+  return `Take the supplement at least ${hrs(r.after)} after the medication, or at least ${hrs(r.before)} before it.${n}`;
 }
-/* Is this moment too close to a medicine for this supplement? Uses the usual times the person entered.
-   Returns null, or { med, at, until } (until = when the wait ends; null when the medicine is still to come). */
+/* When a medication is (or was) taken on one day: logged entries, plus the usual times not yet covered by one.
+   So a late dose moves the window, and a medication logged without a usual time still counts. */
+function dosesOn(S, med, day) {
+  const start = startOfDay(day), k = dayKey(start);
+  const logged = S.logs.filter(l => dayKey(l.ts) === k && l.items.some(i => i.s === med.id)).map(l => l.ts).sort((a, b) => a - b);
+  const usual = (med.times || []).filter(validTime).slice(logged.length).map(t => new Date(start).setHours(+t.slice(0, 2), +t.slice(3), 0, 0));
+  return [...logged, ...usual];
+}
+/* Is this moment too close to a medication for this supplement?
+   Returns null, or { med, at, until } (until = when the wait ends; null when the medication is still to come). */
 export function timingAt(S, supp, ts, rules = medRules(S)) {
   let best = null;
   for (const x of rules) {
     if (x.rule.ask || !x.supps.includes(supp)) continue;
-    for (const t of x.med.times || []) {
-      if (!validTime(t)) continue;
-      for (const dd of [-1, 0, 1]) {
-        const d = new Date(startOfDay(addDays(ts, dd))); d.setHours(+t.slice(0, 2), +t.slice(3));
-        const at = d.getTime(), end = at + x.rule.after * 36e5;
-        if (ts >= at && ts < end) { if (!best || best.until == null || end > best.until) best = { med: x.med, at, until: end }; }
-        else if (ts < at && ts > at - x.rule.before * 36e5 && !best) best = { med: x.med, at, until: null };
-      }
+    for (const dd of [-1, 0, 1]) for (const at of dosesOn(S, x.med, addDays(ts, dd))) {
+      const end = at + x.rule.after * 36e5;
+      if (ts >= at && ts < end) { if (!best || best.until == null || end > best.until) best = { med: x.med, at, until: end }; }
+      else if (ts < at && ts > at - x.rule.before * 36e5 && !best) best = { med: x.med, at, until: null };
     }
   }
   return best;
 }
-export const medLine = m => `${m.name}${(m.times || []).length ? ` (${m.times.map(timeLabel).join(', ')})` : ''}`;
-export const cleanMeds = a => (Array.isArray(a) ? a : []).filter(m => m && m.id && m.name).map(m => ({ ...m, name: String(m.name), times: (Array.isArray(m.times) ? m.times : []).filter(validTime).sort() }));
+/* The other way round: a supplement already logged within the published gap before this medication. */
+export function suppNear(S, med, ts, rules = medRules(S)) {
+  let best = null;
+  for (const x of rules) if (x.med === med && !x.rule.ask && x.rule.before) for (const l of S.logs) {
+    if (l.ts > ts || l.ts <= ts - x.rule.before * 36e5) continue;
+    const supp = x.supps.find(s => l.items.some(i => i.s === s.id));
+    if (supp && (!best || l.ts > best.at)) best = { supp, at: l.ts, gap: x.rule.before };
+  }
+  return best;
+}
+// The latest usual time that has passed today (by more than 30 minutes) without enough doses logged.
+export function missedTime(S, med, now) {
+  const d = new Date(now), min = d.getHours() * 60 + d.getMinutes(), k = dayKey(now);
+  const passed = (med.times || []).filter(t => validTime(t) && timeMin(t) + 30 <= min);
+  const n = S.logs.filter(l => dayKey(l.ts) === k && l.items.some(i => i.s === med.id)).length;
+  return passed.length > n ? passed[passed.length - 1] : null;
+}

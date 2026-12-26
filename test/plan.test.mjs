@@ -67,11 +67,55 @@ test('every rule links its source, uses known ingredient names and has a gap or 
     for (const w of r.with) assert.equal(C.canonKey(w, 'mg'), w);
   }
 });
-test('medicines survive migrate, and appear in the text summary only when listed', () => {
+const med = (o = {}) => ({ id: 'm', name: 'Levothyroxine', strength: '50 mcg', form: 'tablet', dose: 1, stock: '', notes: '', times: ['07:00'], ...o });
+const log = (id, h, items, m = 0) => ({ id, ts: at(h, m), items: items.map(([s, q]) => ({ s, q })) });
+
+test('a medication listed in 2.6.0 gets the new fields; bad entries are dropped', () => {
   assert.deepEqual(C.migrate({ version: 2, supps: [], logs: [] }).meds, []);
-  const S = C.migrate({ version: 2, supps: [mg], logs: [{ id: 'l', ts: at(9), items: [{ s: 'Mag', q: 1 }] }], meds: [{ id: 'm', name: 'X', times: ['07:00'] }, null, {}] });
-  assert.equal(S.meds.length, 1);
+  const S = C.migrate({ version: 2, supps: [], logs: [], meds: [{ id: 'm', name: 'X 5 mg', times: ['07:00', 'bad'] }, null, {}] });
+  assert.deepEqual(S.meds, [{ id: 'm', name: 'X 5 mg', times: ['07:00'], form: 'tablet', dose: 1, strength: '', notes: '', stock: '' }]);
+});
+test('medications never enter supplement totals, units or day counts', () => {
+  const S = state([med()]); S.logs = [log('a', 9, [['Mag', 1]]), log('b', 9, [['m', 1], ['Mag', 1]], 5)];
+  const base = C.computeStats({ ...S, meds: [], logs: S.logs.map(l => ({ ...l, items: l.items.filter(i => i.s !== 'm') })) }, { days: 7, now: at(12) });
+  // medication logged a week before the first supplement: doesn't stretch the period either
+  S.logs.unshift({ id: 'z', ts: C.addDays(at(7), -5), items: [{ s: 'm', q: 1 }] });
   const st = C.computeStats(S, { days: 7, now: at(12) });
-  assert.match(C.textSummary(S, st, { meds: S.meds.map(P.medLine) }), /Medicines I listed: X \(7 AM\)/);
-  assert.doesNotMatch(C.textSummary(S, st), /Medicines/);
+  assert.deepEqual(st.ings, base.ings); assert.deepEqual(st.supps, base.supps);
+  assert.deepEqual([st.N, st.unitsPerDay, st.daysLogged], [base.N, base.unitsPerDay, base.daysLogged]);
+  assert.deepEqual([st.meds.length, st.meds[0].doses, st.meds[0].daysTaken], [1, 1, 1]);
+});
+test('reports name medications, with the strength in use at the time', () => {
+  const S = state([med({ strength: '75 mcg', past: [{ until: at(8), strength: '50 mcg' }] })]);
+  S.logs = [log('a', 7, [['m', 1]]), log('b', 9, [['m', 2], ['Mag', 1]])];
+  const st = C.computeStats(S, { days: 7, now: at(12) });
+  const rows = C.csvLog(S).split('\r\n');
+  assert.match(rows[1], /Levothyroxine,,1,tablet,50 mcg,.*medication$/);
+  assert.match(rows[2], /Levothyroxine,,2,tablets,75 mcg,.*medication$/);
+  assert.match(rows[3], /Mag,.*Magnesium,200,mg,,supplement$/);
+  const t = C.textSummary(S, st, { meds: C.medReport(S, st).map(x => x.line) });
+  assert.match(t, /Medications I listed:\n- Levothyroxine 75 mcg: 1 tablet at 7 AM, logged on 1 of 1 days/);
+  assert.doesNotMatch(C.textSummary(S, st), /Medications/);
+  assert.match(C.csvMeds(S, st), /Levothyroxine,75 mcg,tablet,1,07:00,2,1,1/);
+});
+test('spacing follows the logged dose, not only the usual time', () => {
+  const S = state([med()]); S.logs = [log('a', 9, [['m', 1]])]; // two hours late
+  assert.equal(P.timingAt(S, mg, at(12)).until, at(13));
+  assert.equal(P.timingAt(S, mg, at(13)), null);
+  const none = state([med({ times: [] })]); assert.equal(P.timingAt(none, mg, at(12)), null);
+  none.logs = [log('a', 9, [['m', 1]])]; assert.equal(P.timingAt(none, mg, at(12)).until, at(13));
+  assert.equal(P.medRules(state([med({ archived: true })])).length, 0);
+});
+test('a supplement already taken within the gap is noted for the medication', () => {
+  const S = state([med({ times: ['12:00'] })]); S.logs = [log('a', 9, [['Mag', 1]])];
+  assert.deepEqual([P.suppNear(S, S.meds[0], at(12)).gap, P.suppNear(S, S.meds[0], at(12)).at], [4, at(9)]);
+  assert.equal(P.suppNear(S, S.meds[0], at(13)), null);
+});
+test('a usual time counts as not logged half an hour later, until a dose is logged', () => {
+  const S = state([med({ times: ['07:00', '21:00'] })]);
+  assert.equal(P.missedTime(S, S.meds[0], at(7, 20)), null);
+  assert.equal(P.missedTime(S, S.meds[0], at(8)), '07:00');
+  S.logs = [log('a', 8, [['m', 1]])];
+  assert.equal(P.missedTime(S, S.meds[0], at(12)), null);
+  assert.equal(P.missedTime(S, S.meds[0], at(22)), '21:00');
 });

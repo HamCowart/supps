@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.6.0';
+export const APP_VERSION = '2.7.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -299,7 +299,10 @@ export const FORMS = {
   scoop: ['scoop', 'scoops'], tsp: ['tsp', 'tsp'], tbsp: ['tbsp', 'tbsp'], ml: ['ml', 'ml'],
   drop: ['drop', 'drops'], dropper: ['dropper', 'droppers'], packet: ['packet', 'packets'],
   spray: ['spray', 'sprays'], serving: ['serving', 'servings'],
+  puff: ['puff', 'puffs'], patch: ['patch', 'patches'], injection: ['injection', 'injections'],
 };
+// Offered for medications; puff, patch and injection are only offered there.
+export const MED_FORMS = ['tablet', 'capsule', 'softgel', 'chewable', 'lozenge', 'ml', 'tsp', 'drop', 'spray', 'puff', 'patch', 'injection', 'packet', 'serving'];
 export const formWord = (form, n) => (FORMS[form] || FORMS.serving)[n === 1 ? 0 : 1];
 export function guessForm(s) {
   s = String(s || '').toLowerCase();
@@ -1212,23 +1215,31 @@ export function firstActivity(S) {
 /* Stats for a period. opts: { days: 7|30|90|365|0(all), now } */
 export function computeStats(S, opts = {}) {
   const now = opts.now ?? Date.now();
-  const first = firstActivity(S) ?? now;
+  // Medications are kept apart from supplement totals, averages and day counts (st.meds).
+  const medIds = new Set((S.meds || []).map(m => m.id));
+  const first = firstActivity(medIds.size ? { ...S, logs: S.logs.filter(l => l.items.some(i => !medIds.has(i.s))) } : S) ?? firstActivity(S) ?? now;
   let from = opts.days ? startOfDay(addDays(now, -(opts.days - 1))) : startOfDay(first);
   if (from < startOfDay(first)) from = startOfDay(first);
   const to = now;
   const days = dayRange(from, to), N = days.length;
   const idx = new Map(days.map((d, i) => [d, i]));
-  const byId = new Map(S.supps.map(s => [s.id, s]));
+  const byId = new Map([...S.supps, ...(S.meds || [])].map(s => [s.id, s]));
   const logs = S.logs.filter(l => l.ts >= from && l.ts <= to + DAY).sort((a, b) => a.ts - b.ts);
   const unitsPerDay = new Array(N).fill(0);
   const ing = new Map();
-  const sup = new Map();
+  const sup = new Map(), medm = new Map();
   for (const l of logs) {
     const di = idx.get(dayKey(l.ts));
     if (di == null) continue;
     for (const it of l.items) {
       const q = +it.q || 0;
       if (!q) continue;
+      if (medIds.has(it.s)) {
+        let m = medm.get(it.s);
+        if (!m) medm.set(it.s, m = { sid: it.s, units: 0, doses: 0, days: new Set(), first: l.ts, last: l.ts });
+        m.units += q; m.doses++; m.days.add(di); m.last = l.ts;
+        continue;
+      }
       unitsPerDay[di] += q;
       let su = sup.get(it.s);
       if (!su) sup.set(it.s, su = { sid: it.s, units: 0, perDay: new Array(N).fill(0), times: [] });
@@ -1271,7 +1282,8 @@ export function computeStats(S, opts = {}) {
   let streak = 0;
   for (let i = N - 1; i >= 0; i--) { if (unitsPerDay[i] > 0) streak++; else if (i === N - 1) continue; else break; }
   const checks = (S.checkins || []).filter(c => c.ts >= from && c.ts <= to + DAY);
-  return { from, to, days, N, logs, unitsPerDay, daysLogged, streak, ings, supps, checks, byId };
+  const meds = [...medm.values()].map(({ days: d, ...m }) => ({ ...m, daysTaken: d.size })).sort((a, b) => b.doses - a.doses);
+  return { from, to, days, N, logs, unitsPerDay, daysLogged, streak, ings, supps, meds, checks, byId };
 }
 
 /* Things worth raising with a provider (factual comparisons only, no advice). */
@@ -1354,17 +1366,32 @@ export const toCSV = rows => '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).
 export const isoLocal = ts => { const d = new Date(ts); return `${dayKey(ts)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const round = (n, sig = 5) => (n ? +n.toPrecision(sig) : 0);
 
+/* Medications for reports: what is listed, and what was logged in the period. */
+export const strengthAt = (m, ts) => { for (const p of m.past || []) if (p.strength != null && ts < p.until) return p.strength; return m.strength || ''; };
+export function medReport(S, st) {
+  return (S.meds || []).map(m => ({ m, u: st.meds.find(x => x.sid === m.id) })).filter(x => !x.m.archived || x.u).map(({ m, u }) => {
+    const usual = `${fmtNum(m.dose || 1)} ${formWord(m.form, m.dose || 1)}`;
+    const times = (m.times || []).map(t => fmtClock(+t.slice(0, 2) * 60 + +t.slice(3))).join(', ');
+    return { m, u, usual, times, line: `${m.name}${m.strength ? ' ' + m.strength : ''}: ${usual}${times ? ' at ' + times : ''}${u ? `, logged on ${u.daysTaken} of ${st.N} days` : ', not logged in this period'}${m.archived ? ' (no longer taking)' : ''}` };
+  });
+}
+export function csvMeds(S, st) {
+  return toCSV([['medication', 'strength', 'form', 'usual_amount', 'usual_times', 'doses_logged', 'days_logged', 'days_in_period', 'archived', 'notes'],
+    ...medReport(S, st).map(({ m, u }) => [m.name, m.strength, m.form, m.dose, (m.times || []).join(' '), u ? u.doses : 0, u ? u.daysTaken : 0, st.N, m.archived ? 'yes' : '', m.notes])]);
+}
+
 export function csvLog(S, from = 0) {
-  const byId = new Map(S.supps.map(s => [s.id, s]));
-  const rows = [['date', 'time', 'supplement', 'brand', 'quantity', 'form', 'ingredient_on_label', 'ingredient', 'amount', 'unit', 'note']];
+  const byId = new Map(S.supps.map(s => [s.id, s])), meds = new Map((S.meds || []).map(m => [m.id, m]));
+  const rows = [['date', 'time', 'supplement', 'brand', 'quantity', 'form', 'ingredient_on_label', 'ingredient', 'amount', 'unit', 'note', 'type']];
   for (const l of [...S.logs].filter(l => l.ts >= from).sort((a, b) => a.ts - b.ts)) for (const it of l.items) {
+    const [d, t] = isoLocal(l.ts).split(' '), m = meds.get(it.s);
+    if (m) { rows.push([d, t, m.name, '', it.q, formWord(m.form, it.q), strengthAt(m, l.ts), '', '', '', l.note, 'medication']); continue; }
     const s = byId.get(it.s), def = s ? defAt(s, l.ts) : null;
-    const [d, t] = isoLocal(l.ts).split(' ');
     const base = [d, t, s ? s.name : '(removed)', s && s.brand, it.q, s ? formWord(s.form, it.q) : ''];
     const ss = def && +def.servingSize > 0 ? +def.servingSize : 1;
     const list = def ? ingList(def) : [], comp = compoundRows(list);
-    if (!list.length) rows.push([...base, '', '', '', '', l.note]);
-    for (const i of list) rows.push([...base, i.name, ingKey(i, comp), round(+i.amount / ss * it.q), normUnit(i.unit), l.note]);
+    if (!list.length) rows.push([...base, '', '', '', '', l.note, 'supplement']);
+    for (const i of list) rows.push([...base, i.name, ingKey(i, comp), round(+i.amount / ss * it.q), normUnit(i.unit), l.note, 'supplement']);
   }
   return toCSV(rows);
 }
@@ -1420,7 +1447,7 @@ export function textSummary(S, st, opts = {}) {
     const dt = dates.get(su.sid);
     L.push(`- ${s.name}${s.brand ? ' (' + s.brand + ')' : ''}: ${fmtNum(su.avgOnDays, 1)} ${formWord(s.form, su.avgOnDays)} a day on ${su.daysTaken} of ${st.N} days${su.typicalMin != null ? ', usually ~' + fmtClock(Math.round(su.typicalMin / 30) * 30) : ''}${dt && dt.first >= st.from ? ', started ' + fmtDate(dt.first, { year: false }) : ''}`);
   }
-  if ((opts.meds || []).length) { L.push(''); L.push('Medicines I listed: ' + opts.meds.join('; ')); }
+  if ((opts.meds || []).length) { L.push(''); L.push('Medications I listed:'); opts.meds.forEach(x => L.push('- ' + x)); }
   L.push('');
   L.push('Average daily intake from supplements (food not included):');
   for (const i of st.ings.filter(x => !x.macro)) {
@@ -1594,6 +1621,10 @@ export function migrate(d) {
   S.checkins = (S.checkins || []).filter(c => c && isFinite(c.ts));
   S.routines = (S.routines || []).filter(r => r && r.items);
   S.meds = (Array.isArray(S.meds) ? S.meds : []).filter(m => m && m.id && m.name);
+  for (const m of S.meds) {
+    m.times = (Array.isArray(m.times) ? m.times : []).filter(t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t));
+    m.form = m.form || 'tablet'; m.dose = +m.dose > 0 ? +m.dose : 1; m.strength = m.strength || ''; m.notes = m.notes || ''; m.stock = m.stock ?? '';
+  }
   return S;
 }
 // Most recent earlier log taken around the same time of day (for "repeat" suggestions).

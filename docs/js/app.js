@@ -8,7 +8,7 @@ import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.6.0';
+const BUILD = '2.7.0';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -26,8 +26,14 @@ let S = store.load();
 let tab = 'log', qty = {}, logWhen = null, search = '', statDays = 30, activeRoutine = null;
 let calMonth = null, selDay = null;
 const save = () => store.save(S);
-const byId = id => S.supps.find(s => s.id === id);
+// Supplements and medications share ids in logs and routines, so either can be logged the same way.
+const byId = id => S.supps.find(s => s.id === id) || S.meds.find(m => m.id === id);
+const isMed = id => S.meds.some(m => m.id === id);
 const active = () => S.supps.filter(s => !s.archived);
+const medTime = m => (m.times.length ? m.times[0] : '99');
+const activeMeds = () => S.meds.filter(m => !m.archived).sort((a, b) => medTime(a).localeCompare(medTime(b)) || a.name.localeCompare(b.name));
+// "2 supplements", "1 medication" or "3 items" when mixed
+const countItems = ids => { const m = ids.filter(isMed).length; return !m ? plural(ids.length, 'supplement') : m === ids.length ? plural(m, 'medication') : plural(ids.length, 'item'); };
 const fmtTime = ts => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const fmtDay = ts => {
   const k = dayKey(ts);
@@ -53,7 +59,7 @@ const HUES = [172, 205, 228, 262, 292, 330, 14, 34, 52, 96, 140];
 function hue(s) { let h = 0; for (const c of String(s.name || s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return s.hue ?? HUES[h % HUES.length]; }
 const FACE_OK = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 const avatar = s => s.face && FACE_OK.test(s.face) ? `<div class="av img" aria-hidden="true"><img src="${s.face}" alt=""></div>`
-  : `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
+  : isMed(s.id) ? `<div class="av med" aria-hidden="true">${ic('pill')}</div>` : `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
 
 /* ---------- header / tabs ---------- */
 function header(title, sub = '', actions = '') {
@@ -65,9 +71,9 @@ function header(title, sub = '', actions = '') {
 function render() {
   $$('#tabs button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
   $('#dock').hidden = true;
-  ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps })[tab]();
+  ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps, meds: renderMeds })[tab]();
   // which version is running, and a way to get the latest one now
-  if (tab === 'log' || tab === 'supps') {
+  if (tab === 'log' || tab === 'supps' || tab === 'meds') {
     $('#view').insertAdjacentHTML('beforeend', `<p class="ver tiny muted">Supps ${esc(BUILD)} · <button class="link" data-upd>Check for updates</button></p>`);
     $('#view [data-upd]').onclick = checkForUpdate;
   }
@@ -115,20 +121,24 @@ function routineDone(r) {
 // The routine has a reminder time, that time has passed today, and it isn't logged yet.
 const routineDue = r => P.validTime(r.time) && C.minutesOfDay(Date.now()) >= P.timeMin(r.time);
 let orderCache = null, rulesCache = [];
+// Nothing entered at all, so sample data can't replace anything.
+const isBlank = () => !S.supps.length && !S.meds.length && !S.logs.length && !S.checkins.length;
 function renderLog() {
   const tl = todayLogs(), units = tl.reduce((a, l) => a + C.logUnits(l), 0);
   header('Today', `${longDate(Date.now())} · ${tl.length ? `${plural(tl.length, 'log')}, ${plural(units, 'unit')}` : 'nothing logged yet'}`,
     `<button class="pill" id="b-feel" aria-label="How do you feel?">${ic('smile')}Feel</button>`);
   $('#b-feel').onclick = () => openCheckin();
   const v = $('#view');
-  const acts = active();
-  if (!acts.length) {
+  const acts = active(), meds = activeMeds();
+  if (!acts.length && !meds.length) {
     v.innerHTML = installBanner() + `<div class="empty"><div class="art">${ic('pill')}</div><h2>Add your supplements</h2>
       <p>Snap the <b>front of the bottle</b> and its <b>Supplement Facts</b>, and the details fill in for you.</p>
       <button class="btn" id="e-add" style="max-width:320px;margin:0 auto">${ic('camera')}Add a supplement</button>
-      <p class="small" style="margin-top:18px">Just looking? <button class="link" id="e-demo">Try it with sample data</button></p></div>`;
+      <p class="small" style="margin-top:14px"><button class="link" id="e-med">Add a medication</button></p>
+      ${isBlank() ? '<p class="small" style="margin-top:10px">Just looking? <button class="link" id="e-demo">Try it with sample data</button></p>' : ''}</div>`;
     $('#e-add').onclick = () => openAdd();
-    $('#e-demo').onclick = loadDemo;
+    $('#e-med').onclick = () => editMed();
+    if ($('#e-demo')) $('#e-demo').onclick = loadDemo;
     bindBanner();
     return;
   }
@@ -146,13 +156,13 @@ function renderLog() {
   v.innerHTML = banners() +
     `<div class="chips" role="toolbar" aria-label="Routines">${chips}</div>` +
     (acts.length > 10 ? `<input class="search" id="q" type="search" placeholder="Search ${acts.length} supplements" value="${esc(search)}" autocomplete="off">` : '') +
-    `<div class="list" id="ql" role="list"></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">${S.routines.length ? 'Tap a routine to log it, or its pencil to change it first<br>' : ''}Tap a name to check it · +/− for amount · tap the number to type it</p>` +
+    (meds.length ? `<div class="sec-h med-h"><span>Medications</span></div><div class="list med" id="qm" role="list"></div>${acts.length ? '<div class="sec-h"><span>Supplements</span></div>' : ''}` : '') +
+    `<div class="list" id="ql" role="list" ${acts.length ? '' : 'hidden'}></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">${S.routines.length ? 'Tap a routine to log it, or its pencil to change it first<br>' : ''}Tap a name to check it · +/− for amount · tap the number to type it</p>` +
     (() => { const ev = dayEvents(dayKey(Date.now())); return ev.length ? `<div class="sec-h"><span>Logged today</span><span>tap an entry to edit or delete</span></div><div class="list" id="tl">${ev.map(entryHtml).join('')}</div>` : ''; })();
   bindBanner();
   bindEntries(v);
   drawRows();
-  const list = $('#ql');
-  list.onclick = e => {
+  const tapRow = e => {
     const ed = e.target.closest('[data-edit]');
     if (ed) return editLog(S.logs.find(l => l.id === ed.dataset.edit));
     const row = e.target.closest('.row'); if (!row) return;
@@ -160,8 +170,9 @@ function renderLog() {
     if (e.target.closest('.q')) return pickQty(id);
     const b = e.target.closest('[data-d]');
     if (b) setQty(id, Math.max(0, (qty[id] || 0) + +b.dataset.d));
-    else if (e.target.closest('.main, .av')) setQty(id, qty[id] ? 0 : orderCache.usualQty(id));
+    else if (e.target.closest('.main, .av')) setQty(id, qty[id] ? 0 : usualQty(id));
   };
+  $('#ql').onclick = tapRow; if ($('#qm')) $('#qm').onclick = tapRow;
   const q = $('#q'); if (q) q.oninput = () => { search = q.value; drawRows(); };
   $$('[data-rt]', v).forEach(b => {
     b.onclick = () => logRoutine(b.dataset.rt);
@@ -175,17 +186,28 @@ function renderLog() {
   $('#c-rt').onclick = () => (Object.keys(qty).length ? saveRoutine() : routinesSheet());
   dock();
 }
+const usualQty = id => (isMed(id) && byId(id).dose) || orderCache.usualQty(id);
 function rowHtml(s) {
+  const med = isMed(s.id);
   const n = qty[s.id] || 0, tt = takenToday(s.id), dl = daysLeft(s);
   const bits = [];
   if (tt) bits.push(`<button class="ok" data-edit="${esc(tt.lastId)}" aria-label="Edit or delete today's entry for ${esc(s.name)}">✓ ${tt.n > 1 ? `${fmtNum(tt.n)} · ` : ''}${esc(fmtTime(tt.last))}</button>`);
   if (dl != null && dl <= 7) bits.push(`<span class="low">${dl <= 0 ? 'Out of stock?' : `~${dl} day${dl === 1 ? '' : 's'} left`}</span>`);
-  const near = P.timingAt(S, s, logWhen ?? Date.now(), rulesCache);
+  const near = !med && P.timingAt(S, s, logWhen ?? Date.now(), rulesCache);
+  if (med) {
+    // Facts only: what was taken when, and the published gap. It never says to delay a medication.
+    const x = P.suppNear(S, s, logWhen ?? Date.now(), rulesCache);
+    if (x) bits.push(`<span class="low">${esc(x.supp.name)} taken ${esc(fmtTime(x.at))} · usual gap ${esc(P.hrs(x.gap))}</span>`);
+    const late = logWhen == null && P.missedTime(S, s, Date.now());
+    if (late) bits.push(`<span class="low">${esc(P.timeLabel(late))} not logged</span>`);
+    else if (!tt && s.times.length) bits.push(esc(s.times.map(P.timeLabel).join(', ')));
+  }
   if (near) bits.unshift(`<span class="low">${near.until && logWhen == null ? `Wait until ${esc(fmtTime(near.until))} · ${esc(near.med.name)}` : `Too close to ${esc(near.med.name)} at ${esc(fmtTime(near.at))}`}</span>`);
-  if (!tt) bits.push(esc(ingSummary(s))); // what one tap logs: one pill, drop or dropper, not a whole serving
+  if (med ? !tt || !bits.length : !tt) bits.push(esc(med ? medSummary(s) : ingSummary(s))); // what one tap logs: one pill, drop or dropper, not a whole serving
   return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${bits.filter(Boolean).join(' · ') || esc(formWord(s.form, 1))}</div></div>
     <div class="step"><button class="minus" data-d="-1" aria-label="One less ${esc(s.name)}">−</button><button class="q" aria-label="${esc(s.name)} amount">${fmtNum(n)}</button><button class="plus" data-d="1" aria-label="One more ${esc(s.name)}">+</button></div></div>`;
 }
+const medSummary = m => (m.strength ? `1 ${formWord(m.form, 1)} = ${m.strength}` : `${fmtNum(m.dose || 1)} ${formWord(m.form, m.dose || 1)}`);
 // What one tap logs: one capsule, drop, dropper… (not a whole serving), with what is in it.
 function ingSummary(s) {
   const l = C.ingList(s), ss = +s.servingSize > 0 ? +s.servingSize : 1, comp = C.compoundRows(l);
@@ -196,6 +218,7 @@ function ingSummary(s) {
   return `${one} = ` + shown.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${fmtNum(+(+i.amount / ss).toPrecision(3))} ${C.normUnit(i.unit)}`).join(' · ');
 }
 function drawRows() {
+  if ($('#qm')) $('#qm').innerHTML = activeMeds().map(rowHtml).join('');
   const q = search.trim().toLowerCase();
   const rows = orderCache.order.filter(s => !q || `${s.name} ${s.brand || ''}`.toLowerCase().includes(q));
   $('#ql').innerHTML = rows.map(rowHtml).join('') || `<div class="empty small" style="padding:20px">No match for “${esc(search)}”</div>`;
@@ -228,12 +251,12 @@ function pickQty(id) {
   });
 }
 function dock() {
-  if (tab !== 'log' || !active().length) { $('#dock').hidden = true; return; }
+  if (tab !== 'log' || !(active().length || activeMeds().length)) { $('#dock').hidden = true; return; }
   const d = $('#dock'); d.hidden = false;
   const ids = Object.keys(qty), n = ids.reduce((a, k) => a + qty[k], 0);
   const custom = logWhen != null;
   d.innerHTML = `<button class="when ${custom ? 'custom' : ''}" id="d-when">${ic('clock')}${custom ? esc(fmtDay(logWhen) === 'Today' ? fmtTime(logWhen) : `${fmtDay(logWhen)} ${fmtTime(logWhen)}`) : 'Now'}</button>
-    <button class="btn" id="d-log" ${ids.length ? '' : 'disabled'}>${ids.length ? `Log ${plural(ids.length, 'supplement')}${n !== ids.length ? ` · ${fmtNum(n)}` : ''}` : 'Tap what you took'}</button>
+    <button class="btn" id="d-log" ${ids.length ? '' : 'disabled'}>${ids.length ? `Log ${countItems(ids)}${n !== ids.length ? ` · ${fmtNum(n)}` : ''}` : 'Tap what you took'}</button>
     ${ids.length ? `<button class="clr" id="d-clr" aria-label="Clear selection">${ic('x')}</button>` : ''}`;
   $('#d-when').onclick = pickWhen;
   $('#d-log').onclick = saveLog;
@@ -277,7 +300,10 @@ async function commitLog(items, label, after, undo, asked = false) {
   logging = true;
   try {
     const ts = logWhen ?? Date.now();
-    const recent = items.map(it => { const l = S.logs.find(l => Math.abs(l.ts - ts) < 3600e3 && l.items.some(x => x.s === it.s)); return l ? { s: byId(it.s), l } : null; }).filter(Boolean);
+    // Every usual dose for the day is already logged: always ask, however long ago that was.
+    const full = items.map(it => byId(it.s)).filter(m => isMed(m.id) && m.times.length && S.logs.filter(l => dayKey(l.ts) === dayKey(ts) && l.items.some(x => x.s === m.id)).length >= m.times.length);
+    if (full.length && !asked && !(await confirmBox('Already logged?', `${C.joinNames(full.map(m => m.name))}: every usual dose for ${fmtDay(ts) === 'Today' ? 'today' : fmtDay(ts)} is already logged. Log another?`, 'Log again'))) return;
+    const recent = full.length ? [] : items.map(it => { const l = S.logs.find(l => Math.abs(l.ts - ts) < 3600e3 && l.items.some(x => x.s === it.s)); return l ? { s: byId(it.s), l } : null; }).filter(Boolean);
     if (recent.length && !(asked && logWhen == null)) {
       const r = recent[0];
       const ok = await confirmBox('Already logged?', `${r.s.name}${recent.length > 1 ? ` and ${plural(recent.length - 1, 'other')}` : ''} logged at ${fmtTime(r.l.ts)}. Log again?`, 'Log again');
@@ -289,7 +315,7 @@ async function commitLog(items, label, after, undo, asked = false) {
     save();
     after();
     renderLog();
-    toast(`Logged ${label ? label + ' · ' : ''}${plural(items.length, 'supplement')}${ts < Date.now() - 5 * 6e4 ? ' · ' + fmtDay(ts) + ' ' + fmtTime(ts) : ''}`, 'Undo', () => {
+    toast(`Logged ${label ? label + ' · ' : ''}${countItems(items.map(i => i.s))}${ts < Date.now() - 5 * 6e4 ? ' · ' + fmtDay(ts) + ' ' + fmtTime(ts) : ''}`, 'Undo', () => {
       S.logs = S.logs.filter(l => l.id !== log.id);
       for (const [id, n] of stock) { const s = byId(id); if (s && stockTracked(s)) s.stock = n; }
       save(); undo(); render();
@@ -369,7 +395,7 @@ function manageRoutine(id) {
   const sel = Object.keys(qty).length;
   sheet(r.name, `<div class="card">${Object.entries(r.items).map(([k, n]) => `<div class="kv"><span>${esc(byId(k)?.name || '(removed)')}</span><span class="bold">×${fmtNum(n)}</span></div>`).join('')}</div>
     <button class="btn sec" id="r-up" ${sel ? '' : 'disabled'}>Replace with current selection</button>
-    <p class="tiny muted" style="margin:6px 4px 12px">${sel ? `Uses the ${plural(sel, 'supplement')} selected on the Today screen.` : 'Select amounts on the Today screen first to update this routine.'}</p>
+    <p class="tiny muted" style="margin:6px 4px 12px">${sel ? `Uses the ${countItems(Object.keys(qty))} selected on the Today screen.` : 'Select amounts on the Today screen first to update this routine.'}</p>
     <button class="btn sec" id="r-rem" style="margin-bottom:8px">${ic('clock')}${P.validTime(r.time) ? `Reminder: ${esc(P.timeLabel(r.time))}` : 'Set a reminder'}</button>
     <div class="row-btns"><button class="btn sec" id="r-ren">Rename</button><button class="btn danger" id="r-del">Delete</button></div>`, {
     onMount: () => {
@@ -381,43 +407,66 @@ function manageRoutine(id) {
   });
 }
 
-/* ================================================================ MEDICINES AND SPACING */
-const MED_CAUTION = 'This is a short list of published spacing rules, not a full interaction check. No match doesn’t mean it’s safe. Ask your pharmacist or doctor, and don’t change a medicine because of this app.';
-function medsSheet() {
-  const rules = P.medRules(S), without = (S.meds || []).filter(m => !rules.some(x => x.med === m));
-  sheet('Medicines and spacing', `
-    ${S.meds.length ? `<div class="menu">${S.meds.map(m => `<button data-m="${esc(m.id)}"><span class="ic">${ic('pill')}</span><span><b>${esc(m.name)}</b><small>${m.times.length ? esc(m.times.map(P.timeLabel).join(', ')) : 'No usual time set'}</small></span></button>`).join('')}</div>`
-      : '<p class="small muted" style="margin:0 2px 10px">List your medicines to see which of your supplements to space away from them. With a usual time set, Today also shows when it’s too close.</p>'}
-    <button class="btn sec" id="m-add" style="margin-bottom:12px">${ic('plus')}Add a medicine</button>
+/* ================================================================ MEDICATIONS */
+const MED_CAUTION = 'This is a short list of published spacing rules, not a full interaction check. No match doesn’t mean it’s safe. Ask your pharmacist or doctor, and don’t change a medication because of this app.';
+function renderMeds() {
+  const act = activeMeds(), arch = S.meds.filter(m => m.archived).sort((a, b) => a.name.localeCompare(b.name));
+  header('Medications', S.meds.length ? `${act.length} active${arch.length ? ` · ${arch.length} archived` : ''}` : '', `<button class="pill med" id="b-addm">${ic('plus')}Add</button>`);
+  $('#b-addm').onclick = () => editMed();
+  const v = $('#view');
+  if (!S.meds.length) {
+    v.innerHTML = `<div class="empty"><div class="art med">${ic('pill')}</div><h2>Add your first medication</h2><p>Log medications on Today next to your supplements, and see which supplements to keep hours apart from them.</p><button class="btn med" id="e-addm" style="max-width:320px;margin:0 auto">${ic('plus')}Add a medication</button></div>`;
+    $('#e-addm').onclick = () => editMed();
+    return;
+  }
+  const row = m => {
+    const dl = daysLeft(m);
+    return `<div class="row" data-id="${esc(m.id)}" style="cursor:pointer">${avatar(m)}<div class="main"><div class="nm">${esc(m.name)}</div><div class="sub">${esc([m.strength, `${fmtNum(m.dose || 1)} ${formWord(m.form, m.dose || 1)}`, m.times.length ? m.times.map(P.timeLabel).join(', ') : 'no usual time'].filter(Boolean).join(' · '))}</div></div>
+      <div class="small muted" style="text-align:right;flex:none;padding-right:6px">${stockTracked(m) ? `${fmtNum(+m.stock)} left${dl != null ? `<br><span style="${dl <= 7 ? 'color:var(--warn);font-weight:700' : ''}">~${dl} days</span>` : ''}` : ''}</div></div>`;
+  };
+  const rules = P.medRules(S), without = act.filter(m => !rules.some(x => x.med === m));
+  v.innerHTML = `${backupBanner()}<div class="list med" id="ml">${act.map(row).join('')}</div>
+    ${arch.length ? `<details class="more" style="margin-top:12px"><summary>Archived (${arch.length})</summary><div class="list med" id="ml2">${arch.map(row).join('')}</div></details>` : ''}
+    ${act.length ? `<div class="sec-h"><span>Spacing from your supplements</span></div>
     ${rules.map(x => `<div class="card spc ${x.rule.ask ? 'ask' : ''}"><b>${esc(x.med.name)} and ${esc(C.joinNames(x.keys))}</b>
       <p>${esc(P.ruleText(x.rule))}</p><p class="tiny muted">In your ${esc(C.joinNames(x.supps.map(s => s.name)))} · <a href="${esc(x.rule.src[1])}" target="_blank" rel="noopener noreferrer">${esc(x.rule.src[0])}</a></p></div>`).join('')}
     ${without.length ? `<div class="card small">Supps has no spacing rule for <b>${esc(C.joinNames(without.map(m => m.name)))}</b> with your supplements. That doesn’t mean there is no interaction: ask your pharmacist.</div>` : ''}
-    <p class="tiny muted" style="margin:4px 2px 0">${MED_CAUTION}</p>`, {
-    onMount: sh => {
-      $('#m-add').onclick = () => editMed();
-      $$('[data-m]', sh).forEach(b => b.onclick = () => editMed(S.meds.find(m => m.id === b.dataset.m)));
-    },
-    onClose: () => { if (tab === 'log') renderLog(); },
-  });
+    <p class="tiny muted" style="margin:4px 2px 0">${MED_CAUTION}</p>` : ''}`;
+  bindBanner();
+  $$('.row[data-id]', v).forEach(r => r.onclick = () => editMed(byId(r.dataset.id)));
 }
 function editMed(m) {
   const row = t => `<div class="rem"><span>Usual time</span><input class="in" type="time" data-mt value="${esc(t)}" aria-label="Usual time"></div>`;
-  sheet(m ? 'Edit medicine' : 'Add a medicine', `<label class="f">Name</label><input class="in" id="m-name" list="mednames" value="${esc(m ? m.name : '')}" placeholder="as printed on the bottle" autocomplete="off" autocapitalize="words">
+  const form = m ? m.form : 'tablet';
+  sheet(m ? 'Edit medication' : 'Add a medication', `<label class="f">Name</label><input class="in" id="m-name" list="mednames" value="${esc(m ? m.name : '')}" placeholder="as printed on the bottle" autocomplete="off" autocapitalize="words">
     <datalist id="mednames">${P.MED_NAMES.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
-    <div id="m-times" style="margin-top:8px">${(m && m.times.length ? m.times : ['']).map(row).join('')}</div>
+    <div class="grid2"><div><label class="f">Strength of one</label><input class="in" id="m-str" value="${esc(m ? m.strength : '')}" placeholder="e.g. 50 mcg" autocomplete="off" autocapitalize="off"></div>
+      <div><label class="f">Form</label><select class="in" id="m-form">${C.MED_FORMS.map(f => `<option value="${f}" ${f === form ? 'selected' : ''}>${esc(formWord(f, 1))}</option>`).join('')}</select></div>
+      <div><label class="f">Usual amount</label><input class="in" id="m-dose" inputmode="decimal" value="${esc(m ? m.dose : 1)}"></div>
+      <div><label class="f">In bottle</label><input class="in" id="m-stock" inputmode="decimal" value="${esc(m ? m.stock : '')}" placeholder="optional"></div></div>
+    <div id="m-times" style="margin-top:10px">${(m && m.times.length ? m.times : ['']).map(row).join('')}</div>
     <button class="link small" id="m-more">Add another time</button>
-    <p class="tiny muted" style="margin:10px 2px 0">Times are optional. The list stays on this phone and is included in your backup and provider report.</p>
-    ${m ? '<button class="btn danger sm" id="m-del" style="margin-top:14px;width:100%">Remove this medicine</button>' : ''}`, {
-    foot: '<button class="btn" id="m-save">Save</button>',
+    <label class="f">Notes</label><input class="in" id="m-notes" value="${esc(m ? m.notes : '')}" placeholder="e.g. prescribed by, take with food" autocomplete="off">
+    <p class="tiny muted" style="margin:10px 2px 0">Copy the amounts from your prescription. They stay on this phone and are included in your backups and the reports you share.</p>
+    ${m ? `<div class="row-btns" style="margin-top:14px"><button class="btn sec sm" id="m-arch">${m.archived ? 'Unarchive' : 'Archive'}</button><button class="btn danger sm" id="m-del">Delete</button></div>` : ''}`, {
+    foot: `<button class="btn med" id="m-save">${m ? 'Save changes' : 'Save medication'}</button>`,
     onMount: sh => {
       $('#m-more').onclick = () => $('#m-times').insertAdjacentHTML('beforeend', row(''));
       $('#m-save').onclick = () => {
-        const name = $('#m-name').value.trim(); if (!name) { $('#m-name').focus(); return toast('Type the medicine’s name'); }
-        const times = [...new Set($$('[data-mt]', sh).map(i => i.value).filter(P.validTime))].sort();
-        if (m) Object.assign(m, { name, times }); else S.meds.push({ id: C.uid(), name, times });
-        save(); medsSheet();
+        const name = $('#m-name').value.trim(); if (!name) { $('#m-name').focus(); return toast('Type the medication’s name'); }
+        const num = sel => parseFloat($(sel).value.replace(',', '.')), dose = num('#m-dose'), stock = num('#m-stock');
+        if (!(dose > 0)) { $('#m-dose').focus(); return toast('The usual amount needs to be a number above 0'); }
+        const obj = { name, strength: $('#m-str').value.trim(), form: $('#m-form').value, dose, stock: stock >= 0 ? stock : '', notes: $('#m-notes').value.trim(), times: [...new Set($$('[data-mt]', sh).map(i => i.value).filter(P.validTime))].sort() };
+        if (!m || String(obj.stock) !== String(m.stock ?? '')) obj.stockAt = Date.now();
+        // A new strength mustn't rewrite what past entries say was taken.
+        if (m && (obj.strength !== m.strength) && m.strength && S.logs.some(l => l.items.some(i => i.s === m.id))) m.past = [...(m.past || []), { until: Date.now(), strength: m.strength }];
+        if (m) Object.assign(m, obj); else S.meds.push({ id: C.uid(), created: Date.now(), ...obj });
+        save(); closeSheet(); render(); toast(m ? 'Saved ✓' : `${name} added ✓`);
       };
-      if ($('#m-del')) $('#m-del').onclick = async () => { if (await confirmBox(`Remove ${m.name}?`, '', 'Remove', true)) { S.meds = S.meds.filter(x => x !== m); save(); medsSheet(); } };
+      if (m) {
+        $('#m-arch').onclick = () => { m.archived = !m.archived; delete qty[m.id]; save(); closeSheet(); render(); toast(m.archived ? `${m.name} archived. History kept; hidden from Today.` : `${m.name} restored`); };
+        $('#m-del').onclick = () => deleteSupp(m);
+      }
     },
   });
 }
@@ -546,7 +595,9 @@ function renderStats() {
     <div class="card"><h3><span>By supplement</span><span class="tiny">days taken</span></h3>
       ${st.supps.map(su => { const s = byId(su.sid); if (!s) return ''; return `<div class="adh"><span><b style="font-weight:620">${esc(s.name)}</b></span><span class="r">${su.daysTaken}/${st.N} · ${fmtNum(su.avgOnDays, 1)} ${esc(formWord(s.form, su.avgOnDays))}${su.typicalMin != null ? ` · ~${C.fmtClock(Math.round(su.typicalMin / 30) * 30)}` : ''}</span><div class="bar"><i style="width:${Math.round(su.adherence * 100)}%"></i></div></div>`; }).join('')}
     </div>
-    <div class="card"><h3>Units taken per day</h3>${barChart(st.unitsPerDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'] })}</div>
+    ${st.meds.length ? `<div class="card med"><h3><span>Medications</span><span class="tiny">days logged</span></h3>
+      ${st.meds.map(x => { const m = byId(x.sid); return `<div class="adh"><span><b style="font-weight:620">${esc(m.name)}</b></span><span class="r">${x.daysTaken}/${st.N} · ${plural(x.doses, 'dose')}</span><div class="bar"><i style="width:${Math.round(x.daysTaken / st.N * 100)}%"></i></div></div>`; }).join('')}</div>` : ''}
+    <div class="card"><h3>Supplement units per day</h3>${barChart(st.unitsPerDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'] })}</div>
     ${feelCard(st)}`;
   $$('[data-r]', v).forEach(b => b.onclick = () => { statDays = +b.dataset.r; renderStats(); });
   bindBanner();
@@ -602,7 +653,7 @@ function dayEvents(k) {
 function entryHtml(e) {
   const ms = C.metricsOf(S), pen = `<span class="chev" aria-hidden="true">${ic('edit')}</span>`;
   return e.t === 'l'
-    ? `<div class="entry" role="button" tabindex="0" data-log="${esc(e.l.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} entry"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div>${pen}</div>`
+    ? `<div class="entry" role="button" tabindex="0" data-log="${esc(e.l.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} entry"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag ${isMed(i.s) ? 'med' : ''}">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div>${pen}</div>`
     : `<div class="entry" role="button" tabindex="0" data-ck="${esc(e.c.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} check-in"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${ms.filter(m => e.c[m.k]).map(m => `<span class="tag feel">${esc(m.l)} ${e.c[m.k]}</span>`).join('')}${e.c.note ? `<div class="small muted" style="margin-top:2px">${esc(e.c.note)}</div>` : ''}</div>${pen}</div>`;
 }
 function bindEntries(root) {
@@ -683,11 +734,11 @@ function editLog(l) {
   const q = Object.fromEntries(l.items.map(i => [i.s, i.q]));
   const local = ts => { const d = new Date(ts); return `${dayKey(ts)}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; };
   const draw = () => Object.keys(q).map(id => { const s = byId(id); const n = q[id] || 0;
-    return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(id)}">${s ? avatar(s) : '<div class="av">?</div>'}<div class="main"><div class="nm">${esc(s?.name || '(removed)')}</div></div><div class="step"><button class="minus" data-d="-1" aria-label="less">−</button><span class="q">${fmtNum(n)}</span><button class="plus" data-d="1" aria-label="more">+</button></div></div>`; }).join('');
-  const others = () => active().filter(s => !(s.id in q));
+    return `<div class="row ${n ? 'sel' : ''} ${isMed(id) ? 'med' : ''}" data-id="${esc(id)}">${s ? avatar(s) : '<div class="av">?</div>'}<div class="main"><div class="nm">${esc(s?.name || '(removed)')}</div></div><div class="step"><button class="minus" data-d="-1" aria-label="less">−</button><span class="q">${fmtNum(n)}</span><button class="plus" data-d="1" aria-label="more">+</button></div></div>`; }).join('');
+  const others = () => [...active(), ...activeMeds()].filter(s => !(s.id in q));
   sheet('Edit entry', `<label class="f">When</label><input class="in" type="datetime-local" id="et" value="${local(l.ts)}">
     <label class="f">What you took</label><div class="list" id="el">${draw()}</div>
-    ${others().length ? `<select class="in" id="eadd" style="margin-top:8px"><option value="">＋ Add another supplement…</option>${others().map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select>` : ''}
+    ${others().length ? `<select class="in" id="eadd" style="margin-top:8px"><option value="">＋ Add something else…</option>${others().map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select>` : ''}
     <label class="f">Note</label><input class="in" id="en" value="${esc(l.note || '')}" placeholder="optional, e.g. with breakfast">
     <button class="btn danger sm" id="ed" style="margin-top:16px;width:100%">${ic('trash')}Delete this entry</button>`, {
     foot: '<button class="btn" id="es">Save changes</button>',
@@ -726,12 +777,12 @@ function renderSupps() {
   v.innerHTML = (demoBanner() || backupBanner()) + `<div class="list" id="sl">${act.map(row).join('')}</div>
     ${arch.length ? `<details class="more" style="margin-top:12px"><summary>Archived (${arch.length})</summary><div class="list" id="sl2">${arch.map(row).join('')}</div></details>` : ''}
     <div class="menu" style="margin-top:14px"><button id="s-rt"><span class="ic">${ic('repeat')}</span><span><b>Routines and reminders</b><small>${S.routines.length ? esc(S.routines.map(r => r.name + (P.validTime(r.time) ? ' ' + P.timeLabel(r.time) : '')).join(', ')) : 'Log your usual stack with one tap'}</small></span></button>
-    <button id="s-med"><span class="ic">${ic('clock')}</span><span><b>Medicines and spacing</b><small>${S.meds.length ? esc(S.meds.map(m => m.name).join(', ')) : 'What to keep hours apart from your supplements'}</small></span></button>
+    <button id="s-med"><span class="ic med">${ic('pill')}</span><span><b>Medications and spacing</b><small>${activeMeds().length ? esc(activeMeds().map(m => m.name).join(', ')) : 'What to keep hours apart from your supplements'}</small></span></button>
     <button id="s-share"><span class="ic">${ic('share')}</span><span><b>Share, export &amp; backup</b><small>${S.settings.lastBackup ? `Last backup ${esc(fmtDay(S.settings.lastBackup))}` : '<span class="warnt">Never backed up</span>'}</small></span></button></div>`;
   bindBanner();
   $$('.row[data-id]', v).forEach(r => r.onclick = () => editSupp(byId(r.dataset.id)));
   $('#s-rt').onclick = routinesSheet;
-  $('#s-med').onclick = medsSheet;
+  $('#s-med').onclick = () => go('meds');
   $('#s-share').onclick = () => openShare();
 }
 let askedSample = false;
@@ -1055,7 +1106,7 @@ function pasteSheet(extra = {}) {
     },
   });
 }
-const FORM_LIST = Object.keys(C.FORMS);
+const FORM_LIST = Object.keys(C.FORMS).filter(f => !['puff', 'patch', 'injection'].includes(f));
 const NUTRIENT_NAMES = [...Object.keys(NUTRIENTS).filter(k => !NUTRIENTS[k].macro), 'Omega-3 (total)', 'EPA', 'DHA', 'Fish oil', 'CoQ10', 'Melatonin', 'L-Theanine', 'Ashwagandha', 'Turmeric', 'Curcumin', 'Creatine', 'Collagen', 'Probiotics', 'Lutein', 'Glycine', 'NAC', 'Alpha-lipoic acid', 'Quercetin', 'Elderberry', 'Berberine', 'Inositol', 'Serrapeptase', 'Nattokinase', 'Bromelain', 'Papain', 'Amylase', 'Protease', 'Lipase', 'Lactase', 'Cellulase'];
 const OTHER_UNIT = '__other';
 function editSupp(s, draft = {}) {
@@ -1222,7 +1273,7 @@ async function deleteSupp(s) {
   if (!v) return;
   if (v === 'arch') { s.archived = true; save(); closeSheet(); render(); return toast(`${s.name} archived`); }
   await store.copyBefore(S, `Before deleting ${s.name}`);
-  S.supps = S.supps.filter(x => x !== s);
+  S.supps = S.supps.filter(x => x !== s); S.meds = S.meds.filter(x => x !== s);
   for (const l of S.logs) l.items = l.items.filter(it => it.s !== s.id);
   S.logs = S.logs.filter(l => l.items.length);
   for (const r of S.routines) delete r.items[s.id];
@@ -1256,7 +1307,7 @@ async function shareFiles(files, title) {
 async function exportBackup() {
   const text = await store.backupJSON(S);
   const ok = await shareFiles([mkFile(`supps-backup-${stamp()}.json`, text, 'application/json')], 'Supps backup');
-  if (ok) { S.settings.lastBackup = Date.now(); save(); toast('Backup created. Keep it in Files or iCloud Drive.'); if (tab === 'log' || tab === 'supps') render(); }
+  if (ok) { S.settings.lastBackup = Date.now(); save(); toast('Backup created. Keep it in Files or iCloud Drive.'); if (tab === 'log' || tab === 'supps' || tab === 'meds') render(); }
 }
 function openShare(defDays) {
   import('./pdf.js').catch(() => {});
@@ -1280,7 +1331,7 @@ function openShare(defDays) {
       <p class="tiny muted" style="margin:10px 4px">Your data lives only on this phone. Nothing leaves it unless you share a file.</p>
       <details class="more"><summary>More</summary>
         ${C.hasSampleData(S) ? '<button class="btn sec" id="x-rmdemo" style="margin-bottom:8px">Remove sample data</button>' : ''}
-        ${!S.supps.length ? '<button class="btn sec" id="x-demo" style="margin-bottom:8px">Load sample data</button>' : ''}
+        ${isBlank() ? '<button class="btn sec" id="x-demo" style="margin-bottom:8px">Load sample data</button>' : ''}
         <button class="btn sec" id="x-ocr" style="margin-bottom:8px">Check the label reader</button>
         <button class="btn danger" id="x-wipe">Erase all data on this phone</button>
         <p class="tiny muted" style="margin:10px 4px 0;text-align:center">Supps ${esc(C.APP_VERSION)}</p></details>`, {
@@ -1316,11 +1367,12 @@ async function doExport(kind, days) {
       mkFile(`supps-daily-totals-${tag}.csv`, C.csvDaily(S, st), 'text/csv'),
       mkFile(`supps-averages-${tag}.csv`, C.csvTotals(S, st), 'text/csv'),
       mkFile(`supps-regimen-${tag}.csv`, C.csvRegimen(S, st), 'text/csv'),
+      ...(S.meds.length ? [mkFile(`supps-medications-${tag}.csv`, C.csvMeds(S, st), 'text/csv')] : []),
       ...(S.checkins.length ? [mkFile(`supps-checkins-${stamp()}.csv`, C.csvCheckins(S), 'text/csv')] : []),
     ], 'Supplement data');
   }
   if (kind === 'txt') {
-    const t = C.textSummary(S, st, { name: S.settings.reportName, meds: S.meds.map(P.medLine) });
+    const t = C.textSummary(S, st, { name: S.settings.reportName, meds: C.medReport(S, st).map(x => x.line) });
     try { await navigator.clipboard.writeText(t); toast('Summary copied. Paste it into a message.'); }
     catch (e) { await shareFiles([mkFile(`supplement-summary-${tag}.txt`, t, 'text/plain')], 'Supplement summary'); }
   }
@@ -1384,6 +1436,7 @@ async function wipe() {
 
 /* ================================================================ SAMPLE DATA */
 function loadDemo() {
+  if (!isBlank()) return;
   const mk = (name, brand, form, ss, ings, stock) => ({ id: C.uid(), demo: true, name, brand, form, servingSize: ss, stock, created: Date.now(), ingredients: ings.map(([n, a, u]) => ({ name: n, amount: a, unit: u })) });
   const sp = [
     mk('Multivitamin', 'Sample Brand', 'tablet', 2, [['Vitamin A (as retinyl acetate and 50% as beta-carotene)', 900, 'mcg'], ['Vitamin C (as ascorbic acid)', 250, 'mg'], ['Vitamin D3 (as cholecalciferol)', 25, 'mcg'], ['Vitamin E (as d-alpha tocopheryl succinate)', 30, 'mg'], ['Thiamin', 1.2, 'mg'], ['Riboflavin', 1.3, 'mg'], ['Niacin (as niacinamide)', 16, 'mg'], ['Vitamin B6', 2, 'mg'], ['Folate (as folic acid)', 680, 'mcg DFE'], ['Vitamin B12', 50, 'mcg'], ['Zinc (as zinc oxide)', 11, 'mg'], ['Selenium', 55, 'mcg'], ['Magnesium (as magnesium oxide)', 100, 'mg']], 90),

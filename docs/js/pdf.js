@@ -1,7 +1,7 @@
 /* Provider report as a PDF, built on the phone. No libraries, nothing uploaded.
    Uses the PDF standard fonts (Helvetica), so the file is small and opens anywhere. */
 import * as C from './core.js';
-import { medRules, ruleText, medLine } from './plan.js';
+import { medRules, ruleText } from './plan.js';
 
 const { fmtNum, plural, NUTRIENTS, formWord, fmtDate, fmtClock } = C;
 
@@ -219,7 +219,7 @@ export function reportPDF(S, st, { name = '' } = {}) {
   doc.y += 18;
   doc.text(M, doc.y, `${name ? name + '  ·  ' : ''}${range}  (${plural(st.N, 'day')})`, { size: 11, color: INK, maxW: CW });
   doc.y += 6;
-  para(doc, 'Self-recorded with the Supps app. Ingredient amounts come from product labels as entered by the person; they are not verified. Supplements only: food and medicines are not included.', { size: 8, color: MUTED });
+  para(doc, 'Self-recorded with the Supps app. Ingredient amounts come from product labels as entered by the person; they are not verified. Amounts and averages cover supplements only, not food or medications.', { size: 8, color: MUTED });
 
   /* key numbers */
   const inUse = st.supps.filter(su => st.byId.get(su.sid));
@@ -295,7 +295,13 @@ export function reportPDF(S, st, { name = '' } = {}) {
   const notTaken = S.supps.filter(s => !s.archived && !inUse.some(su => su.sid === s.id));
   if (notTaken.length) para(doc, `Also on file but not taken in this period: ${notTaken.map(s => s.name).join(', ')}.`, { size: 8, gap: 0 });
 
-  if ((S.meds || []).length) para(doc, `Medicines listed by the person: ${S.meds.map(medLine).join('; ')}.`, { size: 8.6, color: INK, gap: 0 });
+  const mr = C.medReport(S, st);
+  if (mr.length) {
+    heading(doc, 'Medications', 'as listed and logged by the person');
+    table(doc, [{ h: 'Medication', w: 200 }, { h: 'Usual amount', w: 90 }, { h: 'Usual times', w: 120 }, { h: 'Days logged', w: 122 }],
+      mr.map(({ m, u, usual, times }) => ({ cells: [{ t: m.name, b: true, sub: [m.strength, m.archived ? 'no longer taking' : '', m.notes].filter(Boolean).join(' · ') }, usual, times || { t: 'not set', c: FAINT }, u ? `${u.daysTaken} of ${st.N} (${plural(u.doses, 'dose')})` : { t: 'not logged', c: FAINT }] })));
+    doc.y += 4;
+  }
   const rules = medRules(S);
   if (rules.length) bullets(doc, rules.map(x => `${x.med.name} and ${C.joinNames(x.keys.map(k => k.toLowerCase().replace(/^vitamin (.)/, (_, l) => 'vitamin ' + l.toUpperCase())))} (${x.supps.map(s => s.name).join(', ')}): ${ruleText(x.rule)} Source: ${x.rule.src[0]}.`), { size: 8.2 });
 

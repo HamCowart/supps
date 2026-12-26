@@ -97,17 +97,41 @@ await Promise.all([
     await page.locator('#rl-add').tap();
     const [type, t] = await file; if (!/^text\/calendar/.test(type) || !/T081500/.test(t) || !/SUMMARY:Morning supplements/.test(t)) throw new Error(type + t.slice(0, 80));
   }, { state: null }),
-  check('medicine: spacing shown, Today warns while it is too close', async ({ page, tap, eq, shot }) => {
-    await tap('#tabs [data-tab=supps]'); await tap('#s-med'); await tap('#m-add'); await page.fill('#m-name', 'Levothyroxine 50 mcg'); await page.fill('[data-mt]', '09:00'); await tap('#m-save');
+  check('medications: own page, own colour on Today, logged apart from supplements', async ({ page, tap, eq, S, shot }) => {
+    await tap('#tabs [data-tab=meds]'); await shot('46-meds-empty'); await tap('#e-addm');
+    await page.fill('#m-name', 'Levothyroxine'); await page.fill('#m-str', '50 mcg'); await page.fill('#m-stock', '30'); await page.fill('[data-mt]', '09:00'); await shot('46-med-edit'); await tap('#m-save');
     const t = await page.locator('.spc').innerText(); if (!/at least 4 hours apart/.test(t) || !/Magnesium Glycinate/.test(t)) throw new Error(t);
-    await shot('46-medicines'); await tap('#sheet [data-close]'); await tap('#tabs [data-tab=log]');
-    await shot('47-too-close');
-    const mg = await page.locator('#ql .row[data-id=mg1] .sub').innerText(); if (!/Wait until 1:00 PM · Levothyroxine 50 mcg/.test(mg)) throw new Error(mg);
-    eq(await page.locator('#ql .row[data-id=d31] .low').count(), 0, 'vitamin D warned');
-    await tap('#tabs [data-tab=supps]'); await tap('#s-med'); await tap('#m-add'); await page.fill('#m-name', 'Something else'); await tap('#m-save');
-    if (!/no spacing rule for Something else/.test(await page.locator('#sheet').innerText())) throw new Error('unknown medicine');
-    const pdf = await page.evaluate(async () => { const { reportPDF } = await import('./js/pdf.js'); const { C, S } = window.__supps; return reportPDF(S, C.computeStats(S, { days: 30 })).length; }); if (pdf < 5000) throw new Error('pdf ' + pdf);
+    await shot('46-medications'); await tap('#tabs [data-tab=log]');
+    const id = await S(() => window.__supps.S.meds[0].id), sub = s => page.locator(`.row[data-id="${s}"] .sub`).innerText();
+    if (!/9 AM not logged/.test(await sub(id))) throw new Error(await sub(id));
+    const bg = sel => page.locator(sel).evaluate(e => getComputedStyle(e).backgroundColor); if (await bg('#qm') === await bg('#ql')) throw new Error('same colour');
+    const before = await S(() => JSON.stringify(window.__supps.C.computeStats(window.__supps.S, { days: 30 }).ings));
+    await page.locator(`#qm .row .main`).tap(); await page.locator('#ql .row[data-id=d31] .plus').tap(); eq(await page.locator('#d-log').innerText(), 'Log 2 items', 'button'); await shot('47-today-meds');
+    await page.locator('#ql .row[data-id=d31] .minus').tap(); eq(await page.locator('#d-log').innerText(), 'Log 1 medication', 'button');
+    await tap('#d-log'); eq(await S(() => [window.__supps.S.logs.length, window.__supps.S.meds[0].stock]), [4, 29], 'logged');
+    eq(await S(() => JSON.stringify(window.__supps.C.computeStats(window.__supps.S, { days: 30 }).ings.map(i => i.key))), JSON.stringify(JSON.parse(before).map(i => i.key)), 'ingredients');
+    if (!/Wait until 2:0\d PM · Levothyroxine/.test(await sub('mg1'))) throw new Error(await sub('mg1')); // from the logged 10 AM dose
+    eq(await page.locator('#ql .row[data-id=d31] .low').count(), 0, 'vitamin D warned'); await shot('47-too-close');
+    // the day's only dose is logged: a second one always asks
+    await page.locator('#qm .plus').tap(); await tap('#d-log'); await page.waitForSelector('#dialog'); await page.locator('#dialog [data-i="1"]').tap(); eq(await S(() => window.__supps.S.logs.length), 4, 'double dose');
+    await tap('#d-clr'); await tap('#tabs [data-tab=stats]'); if (!/Medications/.test(await page.locator('.card.med').innerText())) throw new Error('stats'); await page.locator('.card.med').scrollIntoViewIfNeeded(); await shot('49-stats-meds');
+    await tap('#tabs [data-tab=history]'); eq(await page.locator('.tag.med').count(), 1, 'history'); await tap('.entry'); await page.waitForSelector('#el .row.med'); await tap('#sheet [data-close]');
+    const pdf = await page.evaluate(async () => { const { reportPDF } = await import('./js/pdf.js'); const { C, S } = window.__supps; return new TextDecoder('latin1').decode(reportPDF(S, C.computeStats(S, { days: 30 }))); }); if (!/Levothyroxine/.test(pdf)) throw new Error('pdf');
   }, { init: `{ const R = Date, off = (() => { const d = new R(); d.setHours(10, 0, 0, 0); return d.getTime() - R.now(); })(); window.Date = class extends R { constructor(...a) { a.length ? super(...a) : super(R.now() + off); } static now() { return R.now() + off; } }; }` }),
+  check('medications: in a routine, archive, delete, recovery copy, unknown name', async ({ page, tap, eq, S }) => {
+    if (!/Test med/.test(await page.locator('#qm').innerText())) throw new Error('listed in 2.6.0, missing on Today');
+    await page.locator('[data-rt]').first().tap(); eq(await S(() => window.__supps.S.logs.at(-1).items.map(i => i.s)), ['mg1', 'd31', 'med1'], 'routine');
+    await tap('#tabs [data-tab=meds]'); if (!/no spacing rule for Test med/.test(await page.locator('#view').innerText())) throw new Error('unknown medication');
+    await tap('#ml .row'); await tap('#m-arch'); await tap('#tabs [data-tab=log]'); eq(await page.locator('#qm').count(), 0, 'archived on Today');
+    await tap('#tabs [data-tab=meds]'); await page.locator('details.more summary').tap(); await tap('#ml2 .row'); await tap('#m-del'); await page.locator('#dialog [data-i="1"]').tap(); await page.waitForTimeout(300);
+    eq(await S(() => [window.__supps.S.meds.length, 'med1' in window.__supps.S.routines[0].items]), [0, false], 'deleted');
+    await tap('#tabs [data-tab=supps]'); await tap('#s-share'); await tap('[data-x=copies]'); await page.locator('[data-c]', { hasText: 'Before deleting Test med' }).tap(); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForSelector('#ql .row');
+    eq(await S(() => window.__supps.S.meds.map(m => m.name)), ['Test med'], 'back');
+  }, { state: { ...seed, meds: [{ id: 'med1', name: 'Test med', times: ['08:00'] }], routines: [{ ...seed.routines[0], items: { mg1: 2, d31: 1, med1: 1 } }] } }),
+  check('only a medication: Today works and sample data cannot replace it', async ({ page, tap, eq }) => {
+    await tap('#e-med'); await page.fill('#m-name', 'Solo'); await tap('#m-save'); await page.waitForSelector('#qm .row'); eq(await page.locator('#ql').isVisible(), false, 'empty list');
+    await tap('#tabs [data-tab=history]'); await tap('#b-share2'); await page.locator('#sheet details.more summary').tap(); eq(await page.locator('#x-demo').count(), 0, 'sample data offered');
+  }, { state: null }),
   check('long ingredient names are shown in full and saved unchanged', async ({ page, tap, eq, shot }) => {
     await tap('#tabs [data-tab=supps]'); await page.locator('#sl .row[data-id=mg1]').tap(); await page.waitForSelector('#s-save'); await shot('48-long-names');
     const cut = await page.$$eval('[data-f=name]', xs => xs.filter(x => x.scrollWidth > x.clientWidth + 1 || x.scrollHeight > x.clientHeight + 2).map(x => x.value)); eq(cut, [], 'cut off');
