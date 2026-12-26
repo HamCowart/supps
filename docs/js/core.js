@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.5.2';
+export const APP_VERSION = '2.5.3';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -33,18 +33,27 @@ export const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : (many ||
 
 /* ------------------------------------------------------------------ units */
 export const UNIT_CHOICES = ['mg', 'mcg', 'g', 'IU', 'mcg DFE', 'mcg RAE', 'mg NE', 'B CFU', 'M CFU', 'ml', 'kcal'];
+/* Enzymes are measured by activity, not weight. These units can't be converted to mg or to each other, so an amount
+   stays exactly as printed and only adds up with the same unit. */
+export const ENZYME_UNITS = ['SPU', 'FU', 'SU', 'DU', 'HUT', 'SAPU', 'PU', 'GDU', 'MCU', 'LU', 'FIP', 'ALU', 'CU', 'HCU', 'GalU',
+  'AGU', 'BGU', 'XU', 'FTU', 'DP', 'DPPU', 'INVU', 'PGU', 'SKB', 'USP units', 'units'];
+const ENZYME_BY_LC = new Map(ENZYME_UNITS.map(u => [u.toLowerCase(), u]));
+// The activity unit an enzyme's label normally uses, for a row that was entered as a weight.
+const USUAL_UNIT = { Serrapeptase: 'SPU', Nattokinase: 'FU' };
+export const usualUnit = name => USUAL_UNIT[canonKey(name)] || null;
 const MCG_RE = 'mcg|µg|μg|ug|meg|mog|mcq|mc9|mca|rncg|mcg\\.|micrograms?';
 export function normUnit(u) {
   const s = String(u ?? '').trim();
   const l = s.toLowerCase().replace(/\s+/g, ' ').replace(/\.$/, '');
   if (!l) return 'mg';
+  const enz = ENZYME_BY_LC.get(l.replace(/^fcc /, '').replace(/^usp( units?)?$/, 'usp units').replace(/^(activity )?units?$/, 'units'));
+  if (enz && s !== 'lu' && s !== 'lU') return enz; // "lu" is a misread IU; "LU" is lipase units
   if (new RegExp(`^(${MCG_RE}) ?dfe$`).test(l)) return 'mcg DFE';
   if (new RegExp(`^(${MCG_RE}) ?rae$`).test(l)) return 'mcg RAE';
   if (new RegExp(`^(${MCG_RE})$`).test(l)) return 'mcg';
   if (/^mg ?ne$/.test(l)) return 'mg NE';
   if (/^mg ?(α-?te|a-?te|alpha-?te|at|alpha-tocopherol|dfe|gae)$/.test(l)) return 'mg';
   if (/^(mg|rng|mq|mgs|milligrams?)$/.test(l)) return 'mg';
-  if (/^(m[a-z0-9]{0,2}|™)$/.test(l) && !/^m(l|in|o|on)$/.test(l)) return 'mg'; // a smudged "mg" from the camera
   if (/^(g|gm|grams?)$/.test(l)) return 'g';
   if (/^(iu|i\.u|l\.u|1u|lu|ius)$/.test(l)) return 'IU';
   if (/^(billion|bil|b)( ?cfus?)?$/.test(l)) return 'B CFU';
@@ -53,6 +62,12 @@ export function normUnit(u) {
   if (/^(ml|milliliters?)$/.test(l)) return 'ml';
   if (/^(kcal|cal|calories)$/.test(l)) return 'kcal';
   return s;
+}
+// A unit read from a label, where "m" plus a smudge is "mg". Only for label text: a unit someone picked or typed
+// ("mEq") must never turn into mg.
+function readUnit(u) {
+  const n = normUnit(u);
+  return /^(m[a-z0-9]{0,2}|™)$/i.test(n) && !ENZYME_BY_LC.has(n.toLowerCase()) && !/^(mcg|mg|ml|min|mo|mon)$/i.test(n) ? 'mg' : n;
 }
 const MASS = { mcg: 1, 'mcg DFE': 1, 'mcg RAE': 1, mg: 1e3, 'mg NE': 1e3, g: 1e6 };
 const CFU = { CFU: 1, 'M CFU': 1e6, 'B CFU': 1e9 };
@@ -176,6 +191,7 @@ const ALIASES = [
   [/^lutein\b/, 'Lutein'], [/^(meso-)?zeaxanthin/, 'Zeaxanthin'], [/^lycopene/, 'Lycopene'], [/^astaxanthin/, 'Astaxanthin'],
   [/^(beta|β)[- ]?carotene/, 'Beta-carotene'],
   [/^elderberr|^sambucus/, 'Elderberry'], [/^echinacea/, 'Echinacea'], [/^saw palmetto/, 'Saw palmetto'],
+  [/^serr?[ao]peptase|^serratiopeptidase|^serratia peptidase/, 'Serrapeptase'], [/^natto-?kinase/, 'Nattokinase'],
   [/^psyllium/, 'Psyllium'], [/^caffeine/, 'Caffeine'],
   [/^acetyl[- ]?l-?carnitine|^alcar\b/, 'Acetyl-L-carnitine'], [/^(l-)?carnitine/, 'L-Carnitine'],
   [/^5-?htp\b/, '5-HTP'], [/^gaba\b/, 'GABA'], [/^(l-)?tyrosine/, 'L-Tyrosine'], [/^(l-)?glutamine/, 'L-Glutamine'],
@@ -220,7 +236,7 @@ export function canonKey(name, unit) {
 export function unitFamily(u) {
   if (MASS[u]) return 'mass';
   if (CFU[u]) return 'cfu';
-  return u; // IU (when not convertible), ml, kcal, enzyme units...
+  return u; // IU (when not convertible), ml, kcal, enzyme units (SPU, FU...)
 }
 
 // Share of vitamin A that is preformed (counts toward the UL). Conservative: unknown mix counts fully.
@@ -306,7 +322,10 @@ export function guessForm(s) {
 
 /* ------------------------------------------------------------ label parser */
 const NUM = String.raw`(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)`;
-const UNIT = String.raw`(mcg\s*DFE|mcg\s*RAE|mg\s*NE|mg\s*(?:α-?TE|a-?TE|alpha-?TE|AT)|mcg|µg|μg|mg|grams?|g|IU|billion(?:\s*CFUs?)?|million\s*CFUs?|CFUs?|kcal|mL|m[a-z0-9]{0,2}|™)`;
+const UNIT = String.raw`(mcg\s*DFE|mcg\s*RAE|mg\s*NE|mg\s*(?:α-?TE|a-?TE|alpha-?TE|AT)|mcg|µg|μg|mg|grams?|g|IU|billion(?:\s*CFUs?)?|million\s*CFUs?|CFUs?|kcal|mL|(?:FCC\s*)?(?:HUT|FIP|SKB|DP|[A-Z][A-Z]{0,3}U)|(?:USP\s*)?units?|m[a-z0-9]{0,2}|™)`;
+// Activity units count only as printed, in capitals ("40,000 SPU"), so ordinary words after a number don't match.
+const realUnit = u => /^(mcg|µg|μg|mg|g|grams?|iu|billion|million|cfus?|kcal|ml|m[a-z0-9]{0,2}|™)(\W|\s|$)/i.test(u)
+  || /^(FCC\s*)?(HUT|FIP|SKB|DP|[A-Z][A-Za-z]{0,3}U)$/.test(u) || /^(USP\s*)?units?$/i.test(u);
 const CLEAN_UNIT = /^(mcg|µg|μg|mg|grams?|g|iu|kcal|ml|billion|million|cfus?)\b/i;
 const AMT_RE = new RegExp(`${NUM}\\s*${UNIT}(?![a-z0-9])`, 'gi');
 const END_RE = /^\W{0,3}(percent daily values?|%?\s*daily values? (is |are )?not established|other ingredients|other ingr|ingredients\s*:|inactive ingredients|contains\s*:|allergen|suggested use|directions|recommended use|warning|caution|keep out of reach|store (in|at)|manufactured|distributed|made in|packaged|these statements|this statement|free of|does not contain|no (artificial|gluten)|gluten[- ]free|vegan|non-?gmo)/i;
@@ -352,9 +371,9 @@ export function normalizeOcrText(text, ocr = false) {
 
 /* Text that arrives as one long line (Scan Text into a one-line box, or a pasted run) gets one row per line, so
    "… % Daily Value Vitamin C 250 mg 278% Niacin 10 mg 63% …" reads like the printed table. */
-const ROW_END = new RegExp(`(${NUM}\\s*${UNIT}(?![a-z0-9])(?:\\s*(?:<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%)?(?:\\s*[*†‡]+)?)\\s+(?=[A-Z])`, 'g');
+const ROW_END = new RegExp(`(${NUM}\\s*${UNIT}(?![a-z0-9])(?:\\s*(?:<\\s*1|\\d[\\d,]*(?:\\.\\d+)?)\\s*%)?(?:\\s*[*†‡][\\s*†‡]*)?(?:\\s*\\((?:as|from)\\s[^)]*\\))?)\\s+(?=[A-Z])`, 'g');
 function splitRuns(t) {
-  return t.split('\n').map(l => (l.match(AMT_RE) || []).length < 3 ? l : l
+  return t.split('\n').map(l => [...l.matchAll(AMT_RE)].filter(m => realUnit(m[2])).length < 3 ? l : l
     .replace(/\s+(?=(?:supplement|nutrition)\s+facts|serving\s+size|servings?\s+per|amount\s+per|%\s*daily\s+value|\*+\s*daily\s+value|percent\s+daily|other\s+ingredients)/gi, '\n')
     .replace(/((?:[Dd]aily|DAILY)\s+(?:[Vv]alue|VALUE)|(?:[Pp]er|PER)\s+(?:[Ss]erving|SERVING))\s+(?=[A-Z])/g, '$1\n')
     .replace(ROW_END, '$1\n')).join('\n');
@@ -367,6 +386,7 @@ function findAmount(line, depth0 = 0) {
   AMT_RE.lastIndex = 0;
   let m;
   while ((m = AMT_RE.exec(line))) {
+    if (!realUnit(m[2])) continue;
     let d = depth0, openAt = -1;
     for (let i = 0; i < m.index; i++) {
       const c = line[i];
@@ -618,7 +638,7 @@ function parseLines(lines, start) {
     name = cleanFrag(name).replace(/^includes?\s*$/i, 'Added sugars');
     const amount = parseFloat(String(amt.num).replace(/,/g, ''));
     if (!isFinite(amount) || amount <= 0) return null;
-    let unit = normUnit(amt.unit);
+    let unit = readUnit(amt.unit);
     if (/^grams?$/i.test(amt.unit)) unit = 'g';
     const unitGuess = unit === 'mg' && !CLEAN_UNIT.test(String(amt.unit).trim());
     let dv = null;
@@ -958,6 +978,8 @@ function junkText(s) {
 const cleanForm = f => /^[(\[](as|from|providing)\s+[A-Za-z]/i.test(f) && !/[~_=|<>{}\\]/.test(f);
 /* After parsing: correct camera-garbled words, recognise garbled nutrient names, settle smudged units. */
 function repairIng(ing, ocr) {
+  // "Vitamin D3 5,000 LU" is a misread IU; only enzymes are measured in LU
+  if (/^[A-Z]U$/.test(ing.unit) && ['Vitamin A', 'Vitamin D', 'Vitamin E'].includes(canonKey(ing.name))) ing.unit = 'IU';
   if (ocr) {
     ing.name = fixWords(ing.name)
       .replace(/^[^\p{L}\p{N}(]+/u, '')                              // "© Vitamin B12"
@@ -999,12 +1021,12 @@ function parseColumns(lines, start) {
     if (END_RE.test(s)) { if (amts.length || whole.length) break; continue; }
     if (SKIP_RE.test(s) || COL_HDR.test(s)) { lastAmt = null; continue; }
     let m;
-    if ((m = s.match(AMT_LINE))) {
+    if ((m = s.match(AMT_LINE)) && realUnit(m[2])) {
       lastAmt = { num: m[1], unit: m[2], dv: m[3] != null ? dvOf(m[3] + '%') : m[4] ? '*' : null, at: n++ };
       amts.push(lastAmt); continue;
     }
     if (NUM_LINE.test(s) && !/%/.test(s)) { lastAmt = { num: s.match(new RegExp(NUM))[1], unit: null, dv: null, at: n++ }; amts.push(lastAmt); continue; }
-    if (UNIT_LINE.test(s)) { const a = amts.find(x => !x.unit); if (a) { a.unit = s.match(UNIT_LINE)[1]; lastAmt = a; } continue; }
+    if ((m = s.match(UNIT_LINE)) && realUnit(m[1])) { const a = amts.find(x => !x.unit); if (a) { a.unit = m[1]; lastAmt = a; } continue; }
     if (DV_ONLY_RE.test(s) || MARK_ONLY_RE.test(s)) {
       const dv = dvOf(s);
       // one %DV right after its amount belongs to it; a run of them is the %DV column, in row order
@@ -1026,7 +1048,7 @@ function parseColumns(lines, start) {
   const ings = [];
   const take = Math.min(names.length, sized.length);
   for (let i = 0; i < take; i++) {
-    const a = sized[i], unit = normUnit(a.unit), amount = parseFloat(String(a.num).replace(/,/g, ''));
+    const a = sized[i], unit = readUnit(a.unit), amount = parseFloat(String(a.num).replace(/,/g, ''));
     if (!(amount > 0)) continue;
     const ing = { name: names[i].text, amount, unit: /^grams?$/i.test(a.unit) ? 'g' : unit, dv: a.dv };
     if (unit === 'mg' && !CLEAN_UNIT.test(String(a.unit).trim())) ing.unitGuess = true;

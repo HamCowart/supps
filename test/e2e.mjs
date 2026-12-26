@@ -90,6 +90,27 @@ await step('Scan Text into the box → found → review', async () => {
   const n = await page.locator('.irw').count(); if (n !== 5) throw new Error('ingredients ' + n);
 });
 await step('save pasted supplement', async () => { await tap('#s-save'); await page.waitForTimeout(300); const s = await page.evaluate(() => window.__supps.S.supps.at(-1)); if (!s || s.ingredients.length !== 5 || s.servingSize !== 2) throw new Error(JSON.stringify(s)); console.log('     saved as', s.name, s.ingredients.map(i => `${i.name}=${i.amount}${i.unit}`).join('; ')); });
+await step('enzyme units: read from the label, fixed on a saved mg entry, or typed', async () => {
+  const last = () => page.evaluate(() => window.__supps.S.supps.find(s => s.name === 'Enzyme test').ingredients);
+  const openIt = async () => { await tap('#tabs [data-tab=supps]'); await page.getByText('Enzyme test').first().tap(); await page.waitForTimeout(400); if (!await page.locator('#s-save').count()) await page.getByText('Edit', { exact: true }).first().tap(); await page.waitForSelector('#s-save'); };
+  await tap('#tabs [data-tab=supps]'); await page.getByText('Add', { exact: true }).first().tap(); await page.waitForSelector('#a-text');
+  await page.fill('#a-text', 'Supplement Facts\nServing Size 1 Capsule\nServings Per Container 60\nZinc 11 mg 100%\nSerrapeptase 60,000 SPU** †\nNattokinase 1,500 FU*** †\n† Daily Value not established.');
+  await page.waitForSelector('#a-go:not([disabled])'); await page.locator('#a-text').blur(); await tap('#a-go'); await page.waitForSelector('#s-save');
+  await page.fill('#s-name', 'Enzyme test'); await shot(page, '34-enzyme-units');
+  await tap('#s-save'); await page.waitForTimeout(400);
+  let u = (await last()).map(i => i.amount + i.unit).join(); if (u !== '11mg,60000SPU,1500FU') throw new Error('read ' + u);
+  // the entry as someone would have saved it before these units existed
+  await page.evaluate(() => { const s = window.__supps.S.supps.find(x => x.name === 'Enzyme test'); s.ingredients = s.ingredients.map(i => ({ ...i, unit: 'mg' })); });
+  await openIt(); await page.waitForSelector('[data-unit]'); await shot(page, '35-enzyme-fix');
+  await page.locator('[data-unit]').first().tap();
+  await page.locator('.irw').nth(2).locator('select[data-f=unit]').selectOption('FU');
+  await page.locator('.irw').nth(0).locator('select[data-f=unit]').selectOption('__other');
+  await tap('#s-save'); await page.waitForTimeout(200); if (!await page.locator('#s-save').count()) throw new Error('saved with an empty unit');
+  await page.locator('.irw').nth(0).locator('input[data-f=unit]').fill('mEq');
+  await tap('#s-save'); await page.waitForTimeout(400);
+  u = (await last()).map(i => i.amount + i.unit).join(); if (u !== '11mEq,60000SPU,1500FU') throw new Error('fixed ' + u);
+  await page.evaluate(() => { const S = window.__supps.S; S.supps = S.supps.filter(x => x.name !== 'Enzyme test'); });
+});
 await step('edit and delete an entry from Today', async () => {
   await tap('#tabs [data-tab=log]'); await page.waitForSelector('#tl [data-log]');
   await shot(page, '32-today-entries');
