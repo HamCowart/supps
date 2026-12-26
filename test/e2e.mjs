@@ -56,7 +56,18 @@ await step('select by tapping name and +', async () => {
 await step('quantity picker', async () => { await page.locator('#ql .row').nth(0).locator('.q').tap(); await page.waitForSelector('.qpick'); await shot(page, '04-qty'); await page.locator('.qpick [data-v="3"]').tap(); const q = await page.locator('#ql .row').nth(0).locator('.q').innerText(); if (q !== '3') throw new Error('qty ' + q); });
 await step('time picker', async () => { await tap('#d-when'); await page.waitForSelector('#wt'); await shot(page, '05-when'); await page.locator('.qpick [data-i="1"]').tap(); const w = await page.locator('#d-when').innerText(); if (/Now/.test(w)) throw new Error('when ' + w); });
 await step('log it', async () => { const before = await page.evaluate(() => window.__supps.S.logs.length); await tap('#d-log'); await page.waitForTimeout(300); const after = await page.evaluate(() => window.__supps.S.logs.length); if (after !== before + 1) throw new Error(`logs ${before}->${after}`); await shot(page, '06-logged'); });
-await step('routine chip fills', async () => { const chip = page.locator('[data-rt]').first(); await chip.tap(); const n = await page.locator('#ql .row.sel').count(); if (n < 1) throw new Error('no rows selected'); await shot(page, '07-routine'); await tap('#d-clr'); });
+await step('routine: one tap logs it, Undo takes it back, pencil fills it in', async () => {
+  const n = () => page.evaluate(() => window.__supps.S.logs.length), n0 = await n();
+  const evening = page.locator('[data-rt]').nth(1);
+  await evening.tap(); await page.waitForTimeout(200);
+  if (await n() !== n0 + 1) throw new Error('not logged');
+  if (await page.locator('.rt.done').count() !== 1) throw new Error('not shown as done');
+  await evening.tap(); await page.waitForSelector('#dialog'); // done today: asks
+  await page.locator('#dialog [data-i="1"]').tap(); if (await n() !== n0 + 1) throw new Error('logged twice');
+  await page.locator('#toast button').tap(); await page.waitForTimeout(200); if (await n() !== n0) throw new Error('undo');
+  await tap('[data-fill]'); if (await page.locator('#ql .row.sel').count() < 1) throw new Error('no rows selected');
+  await shot(page, '07-routine'); await tap('#d-clr');
+});
 await step('check-in', async () => { await tap('#b-feel'); await page.waitForSelector('#cs'); await shot(page, '08-checkin'); const sc = page.locator('.scale').first(); await sc.locator('button').nth(3).tap(); await tap('#cs'); await page.waitForTimeout(200); });
 await step('stats', async () => { await tap('#tabs [data-tab=stats]'); await page.waitForSelector('.kpis'); await shot(page, '09-stats'); await page.locator('#view').evaluate(v => v.scrollTo(0, 700)); await shot(page, '10-stats-2'); await page.locator('#view').evaluate(v => v.scrollTo(0, 99999)); await shot(page, '11-stats-3'); });
 await step('ingredient detail', async () => { await page.locator('.ing[data-k]').nth(2).tap(); await page.waitForSelector('#sheet .kpis'); await shot(page, '12-ing'); await tap('#sheet [data-close]'); });
