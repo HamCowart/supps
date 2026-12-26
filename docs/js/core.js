@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.5.3';
+export const APP_VERSION = '2.6.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -1420,6 +1420,7 @@ export function textSummary(S, st, opts = {}) {
     const dt = dates.get(su.sid);
     L.push(`- ${s.name}${s.brand ? ' (' + s.brand + ')' : ''}: ${fmtNum(su.avgOnDays, 1)} ${formWord(s.form, su.avgOnDays)} a day on ${su.daysTaken} of ${st.N} days${su.typicalMin != null ? ', usually ~' + fmtClock(Math.round(su.typicalMin / 30) * 30) : ''}${dt && dt.first >= st.from ? ', started ' + fmtDate(dt.first, { year: false }) : ''}`);
   }
+  if ((opts.meds || []).length) { L.push(''); L.push('Medicines I listed: ' + opts.meds.join('; ')); }
   L.push('');
   L.push('Average daily intake from supplements (food not included):');
   for (const i of st.ings.filter(x => !x.macro)) {
@@ -1579,7 +1580,7 @@ export function removeSampleData(S) {
 }
 
 /* ------------------------------------------------------------ state */
-export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], settings: { lastBackup: 0 } });
+export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], meds: [], settings: { lastBackup: 0 } });
 export function migrate(d) {
   const S = Object.assign(blankState(), d || {});
   S.settings = Object.assign({ lastBackup: 0 }, S.settings || {});
@@ -1592,6 +1593,7 @@ export function migrate(d) {
   S.logs = S.logs.filter(l => l && isFinite(l.ts) && Array.isArray(l.items));
   S.checkins = (S.checkins || []).filter(c => c && isFinite(c.ts));
   S.routines = (S.routines || []).filter(r => r && r.items);
+  S.meds = (Array.isArray(S.meds) ? S.meds : []).filter(m => m && m.id && m.name);
   return S;
 }
 // Most recent earlier log taken around the same time of day (for "repeat" suggestions).

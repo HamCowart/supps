@@ -1,6 +1,7 @@
 /* Provider report as a PDF, built on the phone. No libraries, nothing uploaded.
    Uses the PDF standard fonts (Helvetica), so the file is small and opens anywhere. */
 import * as C from './core.js';
+import { medRules, ruleText, medLine } from './plan.js';
 
 const { fmtNum, plural, NUTRIENTS, formWord, fmtDate, fmtClock } = C;
 
@@ -293,6 +294,10 @@ export function reportPDF(S, st, { name = '' } = {}) {
   }));
   const notTaken = S.supps.filter(s => !s.archived && !inUse.some(su => su.sid === s.id));
   if (notTaken.length) para(doc, `Also on file but not taken in this period: ${notTaken.map(s => s.name).join(', ')}.`, { size: 8, gap: 0 });
+
+  if ((S.meds || []).length) para(doc, `Medicines listed by the person: ${S.meds.map(medLine).join('; ')}.`, { size: 8.6, color: INK, gap: 0 });
+  const rules = medRules(S);
+  if (rules.length) bullets(doc, rules.map(x => `${x.med.name} and ${C.joinNames(x.keys.map(k => k.toLowerCase().replace(/^vitamin (.)/, (_, l) => 'vitamin ' + l.toUpperCase())))} (${x.supps.map(s => s.name).join(', ')}): ${ruleText(x.rule)} Source: ${x.rule.src[0]}.`), { size: 8.2 });
 
   /* intake */
   heading(doc, 'Average daily intake from supplements', 'food not included');
