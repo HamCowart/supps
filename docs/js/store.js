@@ -67,7 +67,7 @@ const ctx = (mode, fn) => copiesDb().then(d => new Promise((res, rej) => {
   if (r) r.onsuccess = () => { out = r.result; };
   t.oncomplete = () => res(out); t.onerror = t.onabort = () => rej(t.error);
 }));
-const hasData = S => S.supps.length + S.logs.length + (S.checkins || []).length > 0;
+const hasData = S => S.supps.length + S.logs.length + (S.checkins || []).length + (S.meds || []).length > 0;
 const putCopy = (id, why, raw, S, ts = Date.now()) => ctx('readwrite', s => s.put({ id, ts, why, raw, supps: S.supps.length, logs: S.logs.length }));
 let pending = null, timer = 0;
 function queueLatest(raw, S) {
