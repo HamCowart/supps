@@ -38,12 +38,19 @@ await Promise.all([
     eq((await saved()).routines.map(r => r.name), ['Morning', 'Evening', 'Lunch'], 'routines');
   }),
   check('arrange: keyboard and drag set your order; eye tucks an item away', async ({ page, more, eq, tap, saved }) => {
-    await more('arrange'); const names = () => page.$$eval('#ar-l .nm', x => x.map(e => e.textContent)), n0 = await names();
+    await more('arrange'); await page.evaluate(() => Promise.all(document.querySelector('#sheet').getAnimations().map(a => a.finished))); const names = () => page.$$eval('#ar-l .nm', x => x.map(e => e.textContent)), n0 = await names();
     await page.locator('[data-grip]').nth(0).focus(); await page.keyboard.press('ArrowDown'); eq((await names()).slice(0, 2), [n0[1], n0[0]], 'arrow');
     const a = await page.locator('[data-grip]').nth(3).boundingBox(), b = await page.locator('[data-grip]').nth(0).boundingBox();
     await page.mouse.move(a.x + 20, a.y + 20); await page.mouse.down(); for (let i = 1; i <= 12; i++) await page.mouse.move(a.x + 20, a.y + 20 + (b.y - a.y - 16) * i / 12); await page.mouse.up();
     const n1 = await names(); eq(n1[0], n0[3], 'drag'); await page.locator('[data-eye]').nth(1).tap(); await tap('#ar-ok'); await tap('#tabs [data-tab=log]');
     eq(await page.$$eval('#ql .nm', x => x.map(e => e.textContent).slice(0, 2)), [n1[0], n1[2]], 'Today'); eq((await saved()).settings.order, 'mine', 'saved');
+  }),
+  check('arrange: a quick flick reaches the top; holding at the bottom edge scrolls a long list to its end', async ({ page, more, eq }) => {
+    await more('arrange'); await page.evaluate(() => Promise.all(document.querySelector('#sheet').getAnimations().map(a => a.finished)));
+    const names = () => page.$$eval('#ar-l .nm', x => x.map(e => e.textContent)), box = i => page.locator('[data-grip]').nth(i).boundingBox(), n0 = await names(), last = n0.length - 1;
+    const flick = async (i, to, hold) => { const a = await box(i); await page.mouse.move(a.x + 20, a.y + 20); await page.mouse.down(); await page.mouse.move(a.x + 20, to); if (hold) await hold(); await page.mouse.up(); };
+    await flick(3, (await box(0)).y - 60); eq((await names())[0], n0[3], 'top');
+    const bottom = await page.evaluate(() => innerHeight - 5); await flick(0, bottom, () => page.waitForFunction(n => [...document.querySelectorAll('#ar-l .nm')].pop().textContent === n, n0[3])); eq((await names())[last], n0[3], 'bottom'); eq((await names()).length, n0.length, 'none lost');
   }),
   check('stats: groups, sorting, your own groups, and the chart reads a day', async ({ page, tap, eq, has, text, S }) => {
     await S(() => { const { S, store } = window.__supps; S.supps[2].groups = ['Sleep']; store.save(S); });

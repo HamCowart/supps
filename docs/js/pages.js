@@ -234,17 +234,18 @@ export function makePages(A) {
         l.onkeydown = e => { const g = e.target.closest('[data-grip]'); if (!g || !/^Arrow(Up|Down)$/.test(e.key)) return; e.preventDefault(); const r = g.closest('.row'), o = e.key === 'ArrowUp' ? r.previousElementSibling : r.nextElementSibling; if (!o) return; if (e.key === 'ArrowUp') o.before(r); else o.after(r); g.focus(); keep(); };
         l.onpointerdown = e => {
           const g = e.target.closest('[data-grip]'); if (!g) return;
-          e.preventDefault(); const r = g.closest('.row'); r.classList.add('drag'); let moved = false;
-          const body = $('.sh-body', sh);
-          const move = ev => {
-            const b = body.getBoundingClientRect(); if (ev.clientY > b.bottom - 40) body.scrollTop += 8; else if (ev.clientY < b.top + 40) body.scrollTop -= 8;
-            const x = r.getBoundingClientRect().left + 30, o = document.elementFromPoint(x, ev.clientY), t = o && o.closest('#ar-l .row'); if (!t || t === r) return;
-            const q = t.getBoundingClientRect(), mid = q.top + q.height / 2, down = r.compareDocumentPosition(t) & 4;
-            if (down && ev.clientY > mid) t.after(r); else if (!down && ev.clientY < mid) t.before(r); else return;
-            moved = true;
+          e.preventDefault(); const r = g.closest('.row'), body = $('.sh-body', sh); r.classList.add('drag'); let moved = false, y = e.clientY, raf = 0;
+          // The row goes before the first other row whose middle is below the finger; past either end counts as the end.
+          const place = () => {
+            const b = body.getBoundingClientRect(), at = Math.max(b.top, Math.min(b.bottom, y));
+            const n = $$('.row', l).find(o => { if (o === r) return false; const q = o.getBoundingClientRect(); return q.top + q.height / 2 > at; }) || null;
+            if (n === r.nextElementSibling) return;
+            l.insertBefore(r, n); moved = true;
           };
-          const up = () => { r.classList.remove('drag'); removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); if (moved) keep(); };
-          addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
+          const edge = () => { const b = body.getBoundingClientRect(), d = y > b.bottom - 40 ? 6 : y < b.top + 40 ? -6 : 0; if (d && moved) { body.scrollTop += d; place(); } raf = requestAnimationFrame(edge); };
+          const move = ev => { y = ev.clientY; place(); };
+          const up = () => { cancelAnimationFrame(raf); r.classList.remove('drag'); removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); if (moved) keep(); };
+          raf = requestAnimationFrame(edge); addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up);
         };
       },
     });
