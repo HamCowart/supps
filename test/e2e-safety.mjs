@@ -51,8 +51,7 @@ await Promise.all([
     await boot(); await page.waitForSelector('#dialog'); await page.locator('#dialog .ghost').tap();
     await page.evaluate(() => { const { S, store } = window.__supps; S.supps.push({ id: 'n', name: 'New one', form: 'capsule', servingSize: 1, ingredients: [], stock: '' }); store.save(S); return store.flushCopies(); });
     await boot(); await page.waitForTimeout(300); eq(await counts(), [1, 0], 'new state');
-    await tap('#tabs [data-tab=stats]'); await tap('#b-share, #tabs [data-tab=history]');
-    if (await page.locator('#b-share2').count()) await tap('#b-share2');
+    await tap('#tabs [data-tab=stats]'); await tap('#b-share');
     await tap('[data-x=copies]'); await page.waitForSelector('[data-c]');
     await page.locator('[data-c]', { hasText: 'Before the data problem' }).tap(); await page.locator('#dialog [data-i="0"]').tap();
     await page.waitForSelector('#ql .row'); eq(await counts(), [2, 3], 'went back');
@@ -65,10 +64,10 @@ await Promise.all([
   check('delete by mistake: recovery copy brings it back; erase clears copies', async ({ page, tap, boot, eq, counts, shot }) => {
     await tap('#tabs [data-tab=supps]'); await shot('41-supps-menu'); await tap('#sl .row'); await tap('#s-del'); await page.locator('#dialog [data-i="1"]').tap(); await page.waitForTimeout(300);
     eq((await counts())[0], 1, 'deleted');
-    await tap('#s-share'); await tap('[data-x=copies]'); await page.waitForSelector('[data-c]'); await shot('42-copies');
+    await tap('#tabs [data-tab=more]'); await tap('[data-go=share]'); await tap('[data-x=copies]'); await page.waitForSelector('[data-c]'); await shot('42-copies');
     await page.locator('[data-c]', { hasText: 'Before deleting' }).tap(); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForSelector('#ql .row');
     eq(await counts(), [2, 3], 'back');
-    await tap('#tabs [data-tab=supps]'); await tap('#s-share'); await page.locator('#sheet details.more summary').tap(); await tap('#x-wipe');
+    await tap('#tabs [data-tab=supps]'); await tap('#tabs [data-tab=more]'); await tap('[data-go=share]'); await page.locator('#sheet details.more summary').tap(); await tap('#x-wipe');
     await page.locator('#dialog [data-i="0"]').tap(); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForTimeout(1500);
     eq((await page.evaluate(() => window.__supps.store.listCopies())).length, 0, 'copies after erase');
     await boot(); await page.waitForTimeout(400); eq(await page.locator('#dialog').count(), 0, 'offers erased data');
@@ -110,12 +109,12 @@ await Promise.all([
     await page.locator('#ql .row[data-id=d31] .minus').tap(); eq(await page.locator('#d-log').innerText(), 'Log 1 medication', 'button');
     await tap('#d-log'); eq(await S(() => [window.__supps.S.logs.length, window.__supps.S.meds[0].stock]), [4, 29], 'logged');
     eq(await S(() => JSON.stringify(window.__supps.C.computeStats(window.__supps.S, { days: 30 }).ings.map(i => i.key))), JSON.stringify(JSON.parse(before).map(i => i.key)), 'ingredients');
-    if (!/Wait until 2:0\d PM · Levothyroxine/.test(await sub('mg1'))) throw new Error(await sub('mg1')); // from the logged 10 AM dose
+    if (!/Wait until 2(:0\d)? PM · Levothyroxine/.test(await sub('mg1'))) throw new Error(await sub('mg1')); // from the logged 10 AM dose
     eq(await page.locator('#ql .row[data-id=d31] .low').count(), 0, 'vitamin D warned'); await shot('47-too-close');
     // the day's only dose is logged: a second one always asks
     await page.locator('#qm .plus').tap(); await tap('#d-log'); await page.waitForSelector('#dialog'); await page.locator('#dialog [data-i="1"]').tap(); eq(await S(() => window.__supps.S.logs.length), 4, 'double dose');
-    await tap('#d-clr'); await tap('#tabs [data-tab=stats]'); if (!/Medications/.test(await page.locator('.card.med').innerText())) throw new Error('stats'); await page.locator('.card.med').scrollIntoViewIfNeeded(); await shot('49-stats-meds');
-    await tap('#tabs [data-tab=history]'); eq(await page.locator('.tag.med').count(), 1, 'history'); await tap('.entry'); await page.waitForSelector('#el .row.med'); await tap('#sheet [data-close]');
+    await tap('#d-clr'); await tap('#tabs [data-tab=stats]'); await tap('[data-sec=prod]'); if (!/Medications/.test(await page.locator('.card.med').innerText())) throw new Error('stats'); await page.locator('.card.med').scrollIntoViewIfNeeded(); await shot('49-stats-meds');
+    await tap('#tabs [data-tab=more]'); await tap('[data-go=history]'); eq(await page.locator('.tag.med').count(), 1, 'history'); await tap('.entry'); await page.waitForSelector('#el .row.med'); await tap('#sheet [data-close]');
     const pdf = await page.evaluate(async () => { const { reportPDF } = await import('./js/pdf.js'); const { C, S } = window.__supps; return new TextDecoder('latin1').decode(reportPDF(S, C.computeStats(S, { days: 30 }))); }); if (!/Levothyroxine/.test(pdf)) throw new Error('pdf');
   }, { init: `{ const R = Date, off = (() => { const d = new R(); d.setHours(10, 0, 0, 0); return d.getTime() - R.now(); })(); window.Date = class extends R { constructor(...a) { a.length ? super(...a) : super(R.now() + off); } static now() { return R.now() + off; } }; }` }),
   check('medications: in a routine, archive, delete, recovery copy, unknown name', async ({ page, tap, eq, S }) => {
@@ -125,12 +124,12 @@ await Promise.all([
     await tap('#ml .row'); await tap('#m-arch'); await tap('#tabs [data-tab=log]'); eq(await page.locator('#qm').count(), 0, 'archived on Today');
     await tap('#tabs [data-tab=meds]'); await page.locator('details.more summary').tap(); await tap('#ml2 .row'); await tap('#m-del'); await page.locator('#dialog [data-i="1"]').tap(); await page.waitForTimeout(300);
     eq(await S(() => [window.__supps.S.meds.length, 'med1' in window.__supps.S.routines[0].items]), [0, false], 'deleted');
-    await tap('#tabs [data-tab=supps]'); await tap('#s-share'); await tap('[data-x=copies]'); await page.locator('[data-c]', { hasText: 'Before deleting Test med' }).tap(); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForSelector('#ql .row');
+    await tap('#tabs [data-tab=supps]'); await tap('#tabs [data-tab=more]'); await tap('[data-go=share]'); await tap('[data-x=copies]'); await page.locator('[data-c]', { hasText: 'Before deleting Test med' }).tap(); await page.locator('#dialog [data-i="0"]').tap(); await page.waitForSelector('#ql .row');
     eq(await S(() => window.__supps.S.meds.map(m => m.name)), ['Test med'], 'back');
   }, { state: { ...seed, meds: [{ id: 'med1', name: 'Test med', times: ['08:00'] }], routines: [{ ...seed.routines[0], items: { mg1: 2, d31: 1, med1: 1 } }] } }),
   check('only a medication: Today works and sample data cannot replace it', async ({ page, tap, eq }) => {
     await tap('#e-med'); await page.fill('#m-name', 'Solo'); await tap('#m-save'); await page.waitForSelector('#qm .row'); eq(await page.locator('#ql').isVisible(), false, 'empty list');
-    await tap('#tabs [data-tab=history]'); await tap('#b-share2'); await page.locator('#sheet details.more summary').tap(); eq(await page.locator('#x-demo').count(), 0, 'sample data offered');
+    await tap('#tabs [data-tab=more]'); await tap('[data-go=history]'); await tap('#b-share2'); await page.locator('#sheet details.more summary').tap(); eq(await page.locator('#x-demo').count(), 0, 'sample data offered');
   }, { state: null }),
   check('long ingredient names are shown in full and saved unchanged', async ({ page, tap, eq, shot }) => {
     await tap('#tabs [data-tab=supps]'); await page.locator('#sl .row[data-id=mg1]').tap(); await page.waitForSelector('#s-save'); await shot('48-long-names');
