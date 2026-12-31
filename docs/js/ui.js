@@ -1,4 +1,5 @@
 /* Small UI toolkit: DOM helpers, icons, toast, bottom sheet, dialogs. */
+import { fmtNum, formWord, plural, fmtDate, parseDayKey } from './core.js';
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -29,6 +30,13 @@ const P = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/>',
   heart: '<path d="M12 20s-7.5-4.6-7.5-10A4.2 4.2 0 0112 7.4 4.2 4.2 0 0119.5 10c0 5.4-7.5 10-7.5 10z"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.3-4.3"/>',
+  flask: '<path d="M9 3h6M10 3v6.5L4.8 18a2 2 0 001.7 3h11a2 2 0 001.7-3L14 9.5V3M7.5 15h9"/>',
+  trial: '<path d="M4 8h13M13.5 4.5L17 8l-3.5 3.5M20 16H7M10.5 12.5L7 16l3.5 3.5"/>',
+  cart: '<path d="M3 4h2.5l2.2 11h10l2-7.5H6.3"/><circle cx="9" cy="19" r="1.5"/><circle cx="16.5" cy="19" r="1.5"/>',
+  sort: '<path d="M4 7h16M4 12h11M4 17h6"/>', check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  eyeoff: '<path d="M4 4l16 16M9.5 5.9A9 9 0 0112 5.5c6 0 9.5 6.5 9.5 6.5a17 17 0 01-2.8 3.5M6.2 7.6A16 16 0 002.5 12S6 18.5 12 18.5a9 9 0 004-.9"/>',
+  grip: '<path d="M5 9h14M5 15h14"/>', down: '<path d="M7 10l5 5 5-5"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
 };
 export const ic = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${P[n] || ''}</svg>`;
@@ -127,4 +135,51 @@ export function sparkline(vals, { h = 28, min = 1, max = 5 } = {}) {
   const w = 200, n = Math.max(1, vals.length - 1);
   const xy = ([i, v]) => `${(i / n * w).toFixed(1)},${(h - 3 - (v - min) / (max - min) * (h - 6)).toFixed(1)}`;
   return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="height:${h}px"><polyline class="pl" points="${pts.map(xy).join(' ')}"/></svg>`;
+}
+
+/* A small native picker that looks like a pill. options: [[value, label]] */
+export const selPill = (id, options, val, label) => `<label class="pill selp"><span>${esc((options.find(o => String(o[0]) === String(val)) || options[0])[1])}</span>${ic('down')}<select id="${id}" aria-label="${esc(label)}">${options.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
+
+/* Up to three series on one shared date axis, each in its own row with its own scale (never two scales on one axis).
+   series: { name, unit, form, vals, intake | symptom (bars), lab (dots), min, max, band: [low, high] } */
+const laneVal = (x, v) => (v == null ? '–' : `${fmtNum(v, v < 10 ? 2 : 1)}${x.form ? ' ' + formWord(x.form, v) : x.unit ? ' ' + x.unit : ''}`);
+const laneAvg = x => { const v = x.vals.filter(q => q != null); return x.lab ? laneVal(x, v[v.length - 1]) + ' latest' : x.symptom ? `${plural(v.filter(q => q > 0).length, 'day')}` : laneVal(x, v.length ? v.reduce((a, b) => a + b, 0) / v.length : null) + ' avg'; };
+export function lanes(series, days, { weekly = false } = {}) {
+  const w = 320, h = 50;
+  const lane = (x, n) => {
+    const v = x.vals.filter(q => q != null), [bl, bh] = x.band || [];
+    let lo = x.min ?? 0, hi = x.max ?? Math.max(...v, bh || 0, 1e-9) * 1.08;
+    if (x.lab) { const all = [...v, bl, bh].filter(q => q != null), a = Math.min(...all), b = Math.max(...all), m = (b - a || Math.abs(b) || 1) * .2; lo = a - m; hi = b + m; }
+    const step = w / x.vals.length, X = i => (i + .5) * step, Y = q => h - 4 - (q - lo) / (hi - lo) * (h - 9);
+    let g = '';
+    if (x.band && (bl != null || bh != null)) { const y1 = bh != null ? Y(bh) : 0, y2 = bl != null ? Y(bl) : h; g += `<rect class="band" x="0" width="${w}" y="${y1.toFixed(1)}" height="${Math.max(1, y2 - y1).toFixed(1)}"/>`; }
+    if (x.intake || x.symptom) x.vals.forEach((q, i) => { if (q > 0) { const y = Math.min(h - 2, h - q / hi * (h - 5)); g += `<rect x="${(X(i) - step * .38).toFixed(2)}" width="${Math.max(1, step * .76).toFixed(2)}" y="${y.toFixed(1)}" height="${(h - y).toFixed(1)}" rx="${Math.min(2, step * .3).toFixed(1)}"/>`; } });
+    else {
+      const pts = x.vals.map((q, i) => (q == null ? null : [X(i), Y(q)])).filter(Boolean);
+      if (pts.length > 1) g += `<polyline points="${pts.map(p => p.map(c => c.toFixed(1)).join()).join(' ')}"/>`;
+      if (x.lab || pts.length <= 40) g += pts.map(p => `<path class="pt ${x.lab ? 'big' : ''}" d="M${p[0].toFixed(1)} ${p[1].toFixed(1)}h.01"/>`).join('');
+    }
+    return `<div class="lane k${n}"><div class="ln-h"><i class="key k${n}"></i><b>${esc(x.name)}</b><span data-lv="${n}">${esc(laneAvg(x))}</span></div>
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="${esc(x.name)}: ${esc(laneAvg(x))}">${g}<line class="base" x1="0" x2="${w}" y1="${h}" y2="${h}"/></svg></div>`;
+  };
+  const d = k => fmtDate(parseDayKey(k), { year: false });
+  return `<div class="lanes"><div class="cross" hidden></div>${series.map(lane).join('')}</div><div class="ln-x"><span>${d(days[0])}</span><span class="ln-d" aria-live="polite">${weekly ? 'weekly averages' : ''}</span><span>${d(days[days.length - 1])}</span></div>`;
+}
+// Which position along the chart is being touched, then back to the summary when the finger lifts.
+function track(el, n, show, clear) {
+  const at = e => { const r = el.getBoundingClientRect(), f = Math.max(0, Math.min(.9999, (e.clientX - r.left) / r.width)); show(Math.floor(f * n), f); };
+  el.addEventListener('pointerdown', at); el.addEventListener('pointermove', at);
+  for (const ev of ['pointerleave', 'pointercancel']) el.addEventListener(ev, clear);
+}
+export function bindLanes(root, series, days, label) {
+  const el = $('.lanes', root), cross = $('.cross', el), d = $('.ln-d', root), was = d.textContent, n = days.length;
+  track(el, n, i => {
+    cross.hidden = false; cross.style.left = `${(i + .5) / n * 100}%`; d.textContent = label(i);
+    series.forEach((x, k) => { $(`[data-lv="${k}"]`, el).textContent = laneVal(x, x.vals[i]); });
+  }, () => { cross.hidden = true; d.textContent = was; series.forEach((x, k) => { $(`[data-lv="${k}"]`, el).textContent = laneAvg(x); }); });
+}
+// A single bar chart: the touched day's value replaces the note above it.
+export function bindRead(box, days, text) {
+  const rd = $('.rd', box.parentNode); if (!rd) return; const was = rd.textContent;
+  track(box, days.length, i => { rd.textContent = text(i); }, () => { rd.textContent = was; });
 }

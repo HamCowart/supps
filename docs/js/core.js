@@ -2,7 +2,7 @@
    Pure functions only (no DOM), so the same code runs in the app and in Node tests. */
 
 // Bump with VERSION in sw.js: the service worker checks they match before it installs an update.
-export const APP_VERSION = '2.7.0';
+export const APP_VERSION = '2.8.0';
 export const DAY = 864e5;
 export const pad = n => String(n).padStart(2, '0');
 export const dayKey = ts => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
@@ -1212,19 +1212,22 @@ export function firstActivity(S) {
   return t === Infinity ? null : t;
 }
 
-/* Stats for a period. opts: { days: 7|30|90|365|0(all), now } */
+/* Stats for a period. opts: { days: 7|30|90|365|0(all), now }, or { from, to } for a past period.
+   opts.only: a Set of supplement ids; the period stays the same, so averages remain per calendar day.
+   opts.whole: keep the asked-for start even if nothing was logged yet (for charts of labs and symptoms). */
 export function computeStats(S, opts = {}) {
-  const now = opts.now ?? Date.now();
+  const now = opts.to ?? opts.now ?? Date.now(), past = opts.from != null, only = opts.only || null;
   // Medications are kept apart from supplement totals, averages and day counts (st.meds).
   const medIds = new Set((S.meds || []).map(m => m.id));
   const first = firstActivity(medIds.size ? { ...S, logs: S.logs.filter(l => l.items.some(i => !medIds.has(i.s))) } : S) ?? firstActivity(S) ?? now;
-  let from = opts.days ? startOfDay(addDays(now, -(opts.days - 1))) : startOfDay(first);
-  if (from < startOfDay(first)) from = startOfDay(first);
+  let from = past ? startOfDay(opts.from) : opts.days ? startOfDay(addDays(now, -(opts.days - 1))) : startOfDay(first);
+  if (!opts.whole && from < startOfDay(first)) from = startOfDay(first);
   const to = now;
   const days = dayRange(from, to), N = days.length;
   const idx = new Map(days.map((d, i) => [d, i]));
   const byId = new Map([...S.supps, ...(S.meds || [])].map(s => [s.id, s]));
-  const logs = S.logs.filter(l => l.ts >= from && l.ts <= to + DAY).sort((a, b) => a.ts - b.ts);
+  const inPeriod = past ? x => idx.has(dayKey(x.ts)) : x => x.ts >= from && x.ts <= to + DAY;
+  const logs = S.logs.filter(inPeriod).sort((a, b) => a.ts - b.ts);
   const unitsPerDay = new Array(N).fill(0);
   const ing = new Map();
   const sup = new Map(), medm = new Map();
@@ -1233,7 +1236,7 @@ export function computeStats(S, opts = {}) {
     if (di == null) continue;
     for (const it of l.items) {
       const q = +it.q || 0;
-      if (!q) continue;
+      if (!q || (only && !only.has(it.s))) continue;
       if (medIds.has(it.s)) {
         let m = medm.get(it.s);
         if (!m) medm.set(it.s, m = { sid: it.s, units: 0, doses: 0, days: new Set(), first: l.ts, last: l.ts });
@@ -1281,9 +1284,9 @@ export function computeStats(S, opts = {}) {
   const daysLogged = unitsPerDay.filter(v => v > 0).length;
   let streak = 0;
   for (let i = N - 1; i >= 0; i--) { if (unitsPerDay[i] > 0) streak++; else if (i === N - 1) continue; else break; }
-  const checks = (S.checkins || []).filter(c => c.ts >= from && c.ts <= to + DAY);
+  const checks = (S.checkins || []).filter(inPeriod);
   const meds = [...medm.values()].map(({ days: d, ...m }) => ({ ...m, daysTaken: d.size })).sort((a, b) => b.doses - a.doses);
-  return { from, to, days, N, logs, unitsPerDay, daysLogged, streak, ings, supps, meds, checks, byId };
+  return { from, to, days, N, logs, unitsPerDay, daysLogged, streak, ings, supps, meds, checks, byId, since: startOfDay(first) };
 }
 
 /* Things worth raising with a provider (factual comparisons only, no advice). */
@@ -1434,6 +1437,7 @@ export function fmtDate(ts, opts) {
   return `${M[d.getMonth()]} ${d.getDate()}${opts && opts.year === false ? '' : ', ' + d.getFullYear()}`;
 }
 export function textSummary(S, st, opts = {}) {
+  const extra = (title, xs) => { if (xs && xs.length) { L.push(''); L.push(title); xs.forEach(x => L.push('- ' + x)); } };
   const L = [];
   const dates = regimenDates(S);
   L.push(`Supplement summary${opts.name ? ' for ' + opts.name : ''}`);
@@ -1463,6 +1467,7 @@ export function textSummary(S, st, opts = {}) {
     L.push(''); L.push('How I felt (average, 1-5):');
     for (const m of metricsOf(S)) { const xs = st.checks.filter(c => c[m.k]).map(c => c[m.k]); if (xs.length) L.push(`- ${m.l}: ${fmtNum(mean(xs), 1)}${m.low ? ' (1 = none, 5 = severe)' : ''} from ${plural(xs.length, 'rating')}`); }
   }
+  extra('Symptoms I logged:', opts.symptoms); extra('Lab results I entered:', opts.labs); extra('One-change trials:', opts.trials);
   L.push(''); L.push('DV = FDA Daily Value; UL = adult upper limit (National Academies/NIH). Amounts are from supplement labels.');
   return L.join('\n');
 }
@@ -1602,12 +1607,13 @@ export function removeSampleData(S) {
   out.routines = (S.routines || []).filter(r => !isSample(r, t0))
     .map(r => ({ ...r, items: Object.fromEntries(Object.entries(r.items).filter(([k]) => !gone.has(k))) }))
     .filter(r => Object.keys(r.items).length);
+  out.trials = (S.trials || []).filter(t => !gone.has(t.sid));
   delete out.demo;
   return { S: out, removed: [...gone] };
 }
 
 /* ------------------------------------------------------------ state */
-export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], meds: [], settings: { lastBackup: 0 } });
+export const blankState = () => ({ version: 2, supps: [], logs: [], checkins: [], routines: [], meds: [], symptoms: [], labs: [], trials: [], settings: { lastBackup: 0 } });
 export function migrate(d) {
   const S = Object.assign(blankState(), d || {});
   S.settings = Object.assign({ lastBackup: 0 }, S.settings || {});
@@ -1620,6 +1626,11 @@ export function migrate(d) {
   S.logs = S.logs.filter(l => l && isFinite(l.ts) && Array.isArray(l.items));
   S.checkins = (S.checkins || []).filter(c => c && isFinite(c.ts));
   S.routines = (S.routines || []).filter(r => r && r.items);
+  const list = k => (Array.isArray(S[k]) ? S[k] : []);
+  S.symptoms = list('symptoms').filter(x => x && x.id && x.name && isFinite(x.ts) && +x.sev >= 1);
+  S.labs = list('labs').filter(x => x && x.id && x.name && isFinite(x.ts) && isFinite(x.value));
+  S.trials = list('trials').filter(x => x && x.id && x.sid && isFinite(x.from) && +x.days > 0).map(x => ({ ...x, watch: Array.isArray(x.watch) ? x.watch : [] }));
+  for (const s of S.supps) if (s.groups && !Array.isArray(s.groups)) delete s.groups;
   S.meds = (Array.isArray(S.meds) ? S.meds : []).filter(m => m && m.id && m.name);
   for (const m of S.meds) {
     m.times = (Array.isArray(m.times) ? m.times : []).filter(t => /^([01]\d|2[0-3]):[0-5]\d$/.test(t));
@@ -1652,7 +1663,11 @@ export function quickOrder(S, now = Date.now()) {
     }
   }
   const act = S.supps.filter(s => !s.archived);
-  const order = act.slice().sort((a, b) => (near.get(b.id) || 0) - (near.get(a.id) || 0) || (all.get(b.id) || 0) - (all.get(a.id) || 0) || (a.order ?? 1e9) - (b.order ?? 1e9) || a.name.localeCompare(b.name));
+  const mine = S.settings && S.settings.order === 'mine' ? (a, b) => (a.order ?? 1e9) - (b.order ?? 1e9) : () => 0;
+  const order = act.slice().sort((a, b) => mine(a, b) || (near.get(b.id) || 0) - (near.get(a.id) || 0) || (all.get(b.id) || 0) - (all.get(a.id) || 0) || (a.order ?? 1e9) - (b.order ?? 1e9) || a.name.localeCompare(b.name));
   const usualQty = id => { const u = usual.get(id); if (!u) return 1; return [...u.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]; };
-  return { order, usualQty };
+  // Taken in the last three weeks, or new and not taken yet: these belong on the first screen. The rest sit one tap away.
+  const recent = new Set(S.logs.filter(l => l.ts >= now - 21 * DAY).flatMap(l => l.items.map(i => i.s)));
+  const often = s => !s.offToday && (recent.has(s.id) || (s.created || 0) >= now - 21 * DAY);
+  return { order, usualQty, often };
 }

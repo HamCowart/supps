@@ -29,19 +29,23 @@ page.on('console', m => { if (!quiet && (m.type() === 'error' || m.type() === 'w
 page.on('dialog', d => { errors.push('native dialog: ' + d.message()); d.dismiss(); });
 const step = async (label, fn) => { try { await Promise.race([fn(), new Promise((_, no) => setTimeout(() => no(new Error('step took over 3 minutes')), 180000))]); console.log('ok  ', label); } catch (e) { console.log('FAIL', label, '-', e.message.split('\n')[0]); errors.push(label + ': ' + e.message.split('\n')[0]); await page.screenshot({ path: `${SHOTS}/fail-${label.replace(/\W+/g, '-')}.png` }).catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.getElementById('dialog-wrap')?.remove()).catch(() => {}); } };
 const tap = sel => page.locator(sel).first().tap();
+const hist = async () => { await tap('#tabs [data-tab=more]'); await tap('[data-go=history]'); };
+const sec = k => tap(`#st-sec [data-sec=${k}]`);
 const pick = async (sel, file) => { const fc = page.waitForEvent('filechooser'); await tap(sel); await (await fc).setFiles(file); };
 const downloads = [];
 page.on('download', d => downloads.push(d));
 
 await page.goto(BASE);
 await step('boot (empty state)', async () => { await page.waitForSelector('#e-demo', { timeout: 8000 }); await shot(page, '01-empty'); });
-await step('version shows on Today; Check for updates says it is the latest', async () => {
+await step('version shows in More; Check for updates says it is the latest', async () => {
   const v = await page.evaluate(() => window.__supps.C.APP_VERSION);
+  await tap('#tabs [data-tab=more]');
   const t = await page.locator('#view .ver').innerText();
   if (!t.includes('Supps ' + v)) throw new Error(t);
   await page.evaluate(() => navigator.serviceWorker.ready);
   await tap('#view [data-upd]');
   await page.waitForFunction(() => /is the latest version/.test((document.querySelector('#toast') || {}).textContent || ''), null, { timeout: 15000 });
+  await tap('#tabs [data-tab=log]');
 });
 await step('sample data', async () => { await tap('#e-demo'); await page.waitForSelector('#ql .row'); await page.waitForSelector('#dm-rm'); await page.waitForTimeout(400); await shot(page, '02-today'); });
 await step('select by tapping name and +', async () => {
@@ -69,10 +73,10 @@ await step('routine: one tap logs it, Undo takes it back, pencil fills it in', a
   await shot(page, '07-routine'); await tap('#d-clr');
 });
 await step('check-in', async () => { await tap('#b-feel'); await page.waitForSelector('#cs'); await shot(page, '08-checkin'); const sc = page.locator('.scale').first(); await sc.locator('button').nth(3).tap(); await tap('#cs'); await page.waitForTimeout(200); });
-await step('stats', async () => { await tap('#tabs [data-tab=stats]'); await page.waitForSelector('.kpis'); await shot(page, '09-stats'); await page.locator('#view').evaluate(v => v.scrollTo(0, 700)); await shot(page, '10-stats-2'); await page.locator('#view').evaluate(v => v.scrollTo(0, 99999)); await shot(page, '11-stats-3'); });
+await step('stats', async () => { await tap('#tabs [data-tab=stats]'); await page.waitForSelector('.kpis'); await shot(page, '09-stats'); for (const k of ['prod', 'feel', 'ing']) { await sec(k); await shot(page, '10-stats-' + k); } });
 await step('ingredient detail', async () => { await page.locator('.ing[data-k]').nth(2).tap(); await page.waitForSelector('#sheet .kpis'); await shot(page, '12-ing'); await tap('#sheet [data-close]'); });
-await step('compare', async () => { await page.locator('#view').evaluate(v => v.scrollTo(0, 99999)); await tap('#b-cmp'); await page.waitForSelector('#sheet .card'); await shot(page, '13-compare'); await tap('#sheet [data-close]'); });
-await step('history', async () => { await tap('#tabs [data-tab=history]'); await page.waitForSelector('#cal'); await shot(page, '14-history'); const d = page.locator('#cal [data-day]').nth(5); await d.tap(); await page.waitForTimeout(200); await shot(page, '15-history-day'); });
+await step('compare', async () => { await sec('feel'); await tap('#b-cmp'); await page.waitForSelector('#sheet .card'); await shot(page, '13-compare'); await tap('#sheet [data-close]'); });
+await step('history', async () => { await hist(); await page.waitForSelector('#cal'); await shot(page, '14-history'); const d = page.locator('#cal [data-day]').nth(5); await d.tap(); await page.waitForTimeout(200); await shot(page, '15-history-day'); });
 await step('edit log entry', async () => { const e = page.locator('[data-log]').first(); if (await e.count()) { await e.tap(); await page.waitForSelector('#es'); await shot(page, '16-edit-log'); await tap('#es'); } });
 await step('supplements', async () => { await tap('#tabs [data-tab=supps]'); await page.waitForSelector('#sl'); await shot(page, '17-supps'); });
 await step('edit supplement', async () => { await page.locator('#sl .row').first().tap(); await page.waitForSelector('#s-save'); await shot(page, '18-edit-supp'); await tap('#sheet [data-close]'); });
@@ -123,7 +127,7 @@ await step('enzyme units: read from the label, fixed on a saved mg entry, or typ
   await page.evaluate(() => { const S = window.__supps.S; S.supps = S.supps.filter(x => x.name !== 'Enzyme test'); });
 });
 await step('edit and delete an entry from Today', async () => {
-  await tap('#tabs [data-tab=log]'); await page.waitForSelector('#tl [data-log]');
+  await tap('#tabs [data-tab=log]'); await tap('#tl-open'); await page.waitForSelector('#tl [data-log]');
   await shot(page, '32-today-entries');
   const n0 = await page.evaluate(() => window.__supps.S.logs.length);
   await page.locator('#tl [data-log]').first().tap(); await page.waitForSelector('#ed'); await shot(page, '33-edit-entry');
@@ -192,7 +196,7 @@ await step('change what you rate', async () => {
 });
 await step('invalid backup file is rejected', async () => {
   fs.writeFileSync('/tmp/not-a-backup.json', '{"hello": 1}');
-  await tap('#tabs [data-tab=history]'); await tap('#b-share2'); await page.waitForSelector('[data-x=restore]');
+  await hist(); await tap('#b-share2'); await page.waitForSelector('[data-x=restore]');
   const fc = page.waitForEvent('filechooser'); await tap('[data-x=restore]'); (await fc).setFiles('/tmp/not-a-backup.json');
   await page.waitForTimeout(300); const t = await page.locator('#toast').innerText(); if (!/isn.t a Supps backup/.test(t)) throw new Error(t);
   await tap('#sheet [data-close]');
@@ -380,7 +384,7 @@ await step('backup → erase → restore', async () => {
   await page.locator('#dialog [data-i="0"]').tap(); await page.locator('#dialog [data-i="0"]').tap();
   await page.waitForTimeout(300);
   const mid = await page.evaluate(() => window.__supps.S.logs.length); if (mid !== 0) throw new Error('not erased');
-  await page.evaluate(() => document.querySelector('#tabs [data-tab=history]').click());
+  await page.evaluate(() => document.querySelector('#tabs [data-tab=more]').click()); await tap('[data-go=history]');
   await tap('#b-share2'); await page.waitForSelector('[data-x=restore]');
   const fc = page.waitForEvent('filechooser'); await tap('[data-x=restore]'); const ch = await fc; await ch.setFiles('/tmp/e2e-backup.json');
   await page.locator('#dialog [data-i="0"]').tap(); await page.waitForTimeout(500);

@@ -2,13 +2,15 @@
 import * as C from './core.js';
 import * as store from './store.js';
 import * as P from './plan.js';
-import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox, promptBox, barChart, sparkline } from './ui.js';
+import * as H from './health.js';
+import { makePages } from './pages.js';
+import { $, $$, esc, ic, toast, sheet, closeSheet, sheetOpen, dialog, confirmBox, promptBox, selPill } from './ui.js';
 
 /* This file's version. It must match core.js (and every ?v= in index.html, and VERSION in sw.js). If the browser
    handed us files from two versions (Safari can keep an old copy of a file in memory), don't run on them: drop the
    offline copy and load the app fresh. Your data is never touched. At most once a minute, so it can't loop; if it
    still doesn't match, index.html shows "Reload Supps". */
-const BUILD = '2.7.0';
+const BUILD = '2.8.0';
 async function repairInstall() {
   try { for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister(); } catch (e) {}
   try { for (const k of await caches.keys()) if (k.startsWith('supps-shell-')) await caches.delete(k); } catch (e) {}
@@ -22,8 +24,9 @@ if (C.APP_VERSION !== BUILD) {
 }
 
 const { fmtNum, plural, dayKey, DAY, NUTRIENTS, formWord } = C;
+const daysLeft = s => H.daysLeft(S, s);
 let S = store.load();
-let tab = 'log', qty = {}, logWhen = null, search = '', statDays = 30, activeRoutine = null;
+let tab = 'log', qty = {}, logWhen = null, search = '', showAll = false, activeRoutine = null;
 let calMonth = null, selDay = null;
 const save = () => store.save(S);
 // Supplements and medications share ids in logs and routines, so either can be logged the same way.
@@ -35,6 +38,7 @@ const activeMeds = () => S.meds.filter(m => !m.archived).sort((a, b) => medTime(
 // "2 supplements", "1 medication" or "3 items" when mixed
 const countItems = ids => { const m = ids.filter(isMed).length; return !m ? plural(ids.length, 'supplement') : m === ids.length ? plural(m, 'medication') : plural(ids.length, 'item'); };
 const fmtTime = ts => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const hour = ts => fmtTime(ts).replace(':00', ''); // "7 AM", for tight places
 const fmtDay = ts => {
   const k = dayKey(ts);
   if (k === dayKey(Date.now())) return 'Today';
@@ -58,22 +62,27 @@ function initials(name) {
 const HUES = [172, 205, 228, 262, 292, 330, 14, 34, 52, 96, 140];
 function hue(s) { let h = 0; for (const c of String(s.name || s)) h = (h * 31 + c.charCodeAt(0)) >>> 0; return s.hue ?? HUES[h % HUES.length]; }
 const FACE_OK = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
-const avatar = s => s.face && FACE_OK.test(s.face) ? `<div class="av img" aria-hidden="true"><img src="${s.face}" alt=""></div>`
+const avatar = s => s.face && !s.noFace && FACE_OK.test(s.face) ? `<div class="av img" aria-hidden="true"><img src="${s.face}" alt=""></div>`
   : isMed(s.id) ? `<div class="av med" aria-hidden="true">${ic('pill')}</div>` : `<div class="av" style="--h:${hue(s)}" aria-hidden="true">${esc(initials(s.name))}</div>`;
 
 /* ---------- header / tabs ---------- */
-function header(title, sub = '', actions = '') {
+const PAGES = { history: 1, symptoms: 1, labs: 1, trials: 1, cost: 1 }; // opened from More (or Today), with a way back
+let backTo = 'more';
+function header(title, sub = '', actions = '', back = false) {
   $('#title').textContent = title;
+  $('#back').hidden = !back;
   $('#subtitle').textContent = sub;
   $('#subtitle').hidden = !sub;
   $('#actions').innerHTML = actions;
 }
 function render() {
-  $$('#tabs button').forEach(b => { const on = b.dataset.tab === tab; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
+  const cur = PAGES[tab] ? backTo : tab;
+  $$('#tabs button').forEach(b => { const on = b.dataset.tab === cur; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); });
   $('#dock').hidden = true;
-  ({ log: renderLog, stats: renderStats, history: renderHistory, supps: renderSupps, meds: renderMeds })[tab]();
+  ({ log: renderLog, stats: pages.renderStats, history: renderHistory, supps: renderSupps, meds: renderMeds, more: pages.renderMore,
+    symptoms: pages.renderSymptoms, labs: pages.renderLabs, trials: pages.renderTrials, cost: pages.renderCost })[tab]();
   // which version is running, and a way to get the latest one now
-  if (tab === 'log' || tab === 'supps' || tab === 'meds') {
+  if (tab === 'more' || tab === 'supps') {
     $('#view').insertAdjacentHTML('beforeend', `<p class="ver tiny muted">Supps ${esc(BUILD)} · <button class="link" data-upd>Check for updates</button></p>`);
     $('#view [data-upd]').onclick = checkForUpdate;
   }
@@ -93,7 +102,10 @@ async function checkForUpdate() {
     else toast(`Supps ${BUILD} is the latest version.`);
   } catch (e) { toast('Couldn’t check for updates. Check your connection, then try again.'); }
 }
-function go(t) { tab = t; $('#view').scrollTop = 0; render(); }
+function go(t) { if (PAGES[t] && !PAGES[tab]) backTo = tab === 'log' ? 'log' : 'more'; tab = t; $('#view').scrollTop = 0; render(); }
+$('#back').onclick = () => go(backTo);
+// Text size (More › Text size): the screens, sheets and messages grow; the layout stays the same.
+function applyText() { document.documentElement.dataset.z = S.settings.text || 0; document.documentElement.style.setProperty('--z', [1, 1.12, 1.25][S.settings.text || 0] || 1); }
 $$('#tabs button').forEach(b => b.onclick = () => { if (tab === b.dataset.tab) $('#view').scrollTo({ top: 0, behavior: 'smooth' }); else go(b.dataset.tab); });
 
 /* ================================================================ LOG */
@@ -102,15 +114,6 @@ function takenToday(id) {
   let n = 0, last = 0, lastId = null;
   for (const l of todayLogs()) for (const it of l.items) if (it.s === id) { n += it.q; if (l.ts > last) { last = l.ts; lastId = l.id; } }
   return n ? { n, last, lastId } : null;
-}
-function daysLeft(s) {
-  if (s.stock === '' || s.stock == null) return null;
-  const since = Date.now() - 14 * DAY;
-  let used = 0, first = Infinity;
-  for (const l of S.logs) if (l.ts >= since) for (const it of l.items) if (it.s === s.id) { used += it.q; first = Math.min(first, l.ts); }
-  if (!used) return null;
-  const days = Math.max(1, Math.min(14, (Date.now() - first) / DAY + 1));
-  return Math.floor(s.stock / (used / days));
 }
 function routineDone(r) {
   const tot = {};
@@ -122,45 +125,45 @@ function routineDone(r) {
 const routineDue = r => P.validTime(r.time) && C.minutesOfDay(Date.now()) >= P.timeMin(r.time);
 let orderCache = null, rulesCache = [];
 // Nothing entered at all, so sample data can't replace anything.
-const isBlank = () => !S.supps.length && !S.meds.length && !S.logs.length && !S.checkins.length;
+const isBlank = () => !S.supps.length && !S.meds.length && !S.logs.length && !S.checkins.length && !S.symptoms.length && !S.labs.length;
 function renderLog() {
-  const tl = todayLogs(), units = tl.reduce((a, l) => a + C.logUnits(l), 0);
-  header('Today', `${longDate(Date.now())} · ${tl.length ? `${plural(tl.length, 'log')}, ${plural(units, 'unit')}` : 'nothing logged yet'}`,
-    `<button class="pill" id="b-feel" aria-label="How do you feel?">${ic('smile')}Feel</button>`);
+  header('Today', longDate(Date.now()), `<button class="ibtn" id="b-hist" aria-label="History">${ic('history')}</button><button class="pill" id="b-feel" aria-label="How do you feel?">${ic('smile')}Feel</button>`);
   $('#b-feel').onclick = () => openCheckin();
+  $('#b-hist').onclick = () => go('history');
   const v = $('#view');
   const acts = active(), meds = activeMeds();
   if (!acts.length && !meds.length) {
     v.innerHTML = installBanner() + `<div class="empty"><div class="art">${ic('pill')}</div><h2>Add your supplements</h2>
-      <p>Snap the <b>front of the bottle</b> and its <b>Supplement Facts</b>, and the details fill in for you.</p>
-      <button class="btn" id="e-add" style="max-width:320px;margin:0 auto">${ic('camera')}Add a supplement</button>
-      <p class="small" style="margin-top:14px"><button class="link" id="e-med">Add a medication</button></p>
+      <p>Point your iPhone at the label and the ingredients fill in for you.</p>
+      <button class="btn" id="e-add" style="max-width:320px;margin:0 auto">${ic('plus')}Add a supplement</button>
+      <p class="small" style="margin-top:14px"><button class="link" id="e-med">Add a medication</button> · <button class="link" id="e-how">How it works</button></p>
       ${isBlank() ? '<p class="small" style="margin-top:10px">Just looking? <button class="link" id="e-demo">Try it with sample data</button></p>' : ''}</div>`;
     $('#e-add').onclick = () => openAdd();
     $('#e-med').onclick = () => editMed();
+    $('#e-how').onclick = pages.help;
     if ($('#e-demo')) $('#e-demo').onclick = loadDemo;
-    bindBanner();
+    bindBanner(); dock();
     return;
   }
   orderCache = C.quickOrder(S);
   rulesCache = P.medRules(S);
   const sim = C.similarLog(S);
-  const chips = [
-    ...S.routines.map(r => {
-      const done = routineDone(r), on = activeRoutine === r.id, due = !done && routineDue(r);
-      return `<div class="rt ${on ? 'on' : ''} ${done && !on ? 'done' : ''} ${due ? 'due' : ''}"><button class="chip" data-rt="${esc(r.id)}" aria-label="Log ${esc(r.name)} now${done ? ' (already done today)' : ''}">${ic('log')}${esc(r.name)}${due ? `<small>${esc(P.timeLabel(r.time))}</small>` : ''}</button><button class="rt-ed" data-fill="${esc(r.id)}" aria-label="Change amounts before logging ${esc(r.name)}">${ic('edit')}</button></div>`;
-    }),
-    sim && !S.routines.length ? `<button class="chip ${activeRoutine === 'sim' ? 'on' : ''}" id="c-sim">${ic('repeat')}Same as ${esc(fmtDay(sim.ts))} ${esc(fmtTime(sim.ts))}</button>` : '',
-    `<button class="chip ghost" id="c-rt">${ic('plus')}${S.routines.length ? 'Routine' : 'Save as routine'}</button>`,
-  ].join('');
+  const cards = S.routines.map(r => {
+    const done = routineDone(r), on = activeRoutine === r.id, due = !done && routineDue(r), n = Object.keys(r.items).filter(id => byId(id) && !byId(id).archived).length;
+    return `<div class="rt ${on ? 'on' : ''} ${done && !on ? 'done' : ''} ${due ? 'due' : ''}"><button class="rt-m" data-rt="${esc(r.id)}" aria-label="Log ${esc(r.name)} now${done ? ' (already done today)' : ''}"><span class="tick">${done ? ic('check') : ''}</span><span class="rt-t"><b>${esc(r.name)}</b><small>${done ? 'Done today' : `${due ? esc(P.timeLabel(r.time)) + ' · ' : ''}${plural(n, 'item')}`}</small></span></button><button class="rt-ed" data-fill="${esc(r.id)}" aria-label="Change amounts before logging ${esc(r.name)}">${ic('edit')}</button></div>`;
+  });
+  if (sim && !cards.length) cards.push(`<div class="rt ${activeRoutine === 'sim' ? 'on' : ''}"><button class="rt-m" id="c-sim"><span class="tick">${ic('repeat')}</span><span class="rt-t"><b>Same as last time</b><small>${esc(fmtDay(sim.ts))} ${esc(fmtTime(sim.ts))} · ${plural(sim.items.length, 'item')}</small></span></button></div>`);
+  const ev = dayEvents(dayKey(Date.now())), taken = new Set(todayLogs().flatMap(l => l.items.map(i => i.s))).size, last = ev[ev.length - 1];
   v.innerHTML = banners() +
-    `<div class="chips" role="toolbar" aria-label="Routines">${chips}</div>` +
-    (acts.length > 10 ? `<input class="search" id="q" type="search" placeholder="Search ${acts.length} supplements" value="${esc(search)}" autocomplete="off">` : '') +
+    (cards.length ? `<div class="rts n${Math.min(3, cards.length)}" role="toolbar" aria-label="Routines">${cards.join('')}</div>` : '') +
+    (ev.length ? `<button class="strip" id="tl-open">${ic('log')}<span><b>${taken ? `${plural(taken, 'item')} taken today` : 'Noted today'}</b> · last ${esc(fmtTime(last.ts))}</span>${ic('right', 'go')}</button>` : '') +
     (meds.length ? `<div class="sec-h med-h"><span>Medications</span></div><div class="list med" id="qm" role="list"></div>${acts.length ? '<div class="sec-h"><span>Supplements</span></div>' : ''}` : '') +
-    `<div class="list" id="ql" role="list" ${acts.length ? '' : 'hidden'}></div><p class="tiny muted" style="text-align:center;margin:12px 0 0">${S.routines.length ? 'Tap a routine to log it, or its pencil to change it first<br>' : ''}Tap a name to check it · +/− for amount · tap the number to type it</p>` +
-    (() => { const ev = dayEvents(dayKey(Date.now())); return ev.length ? `<div class="sec-h"><span>Logged today</span><span>tap an entry to edit or delete</span></div><div class="list" id="tl">${ev.map(entryHtml).join('')}</div>` : ''; })();
+    `<input class="search" id="q" type="search" placeholder="Search ${acts.length} supplements" value="${esc(search)}" autocomplete="off" hidden>
+    <div class="list" id="ql" role="list" ${acts.length ? '' : 'hidden'}></div>
+    <div class="quiet"><button class="link" id="ql-more" hidden></button><button class="link" id="c-rt" hidden>Save these as a routine</button>${acts.length > 1 ? '<button class="link" id="c-arr">Arrange</button>' : ''}</div>` +
+    (S.logs.length ? '' : '<p class="tip">Tap a name to pick it, then tap <b>Log</b>.</p>');
   bindBanner();
-  bindEntries(v);
+  if ($('#tl-open')) $('#tl-open').onclick = todaySheet;
   drawRows();
   const tapRow = e => {
     const ed = e.target.closest('[data-edit]');
@@ -183,8 +186,15 @@ function renderLog() {
   });
   $$('[data-fill]', v).forEach(b => b.onclick = () => applyRoutine(b.dataset.fill));
   if ($('#c-sim')) $('#c-sim').onclick = () => { if (activeRoutine === 'sim') { qty = {}; activeRoutine = null; } else { qty = {}; for (const it of sim.items) if (byId(it.s) && !byId(it.s).archived) qty[it.s] = it.q; activeRoutine = 'sim'; } renderLog(); };
-  $('#c-rt').onclick = () => (Object.keys(qty).length ? saveRoutine() : routinesSheet());
+  $('#c-rt').onclick = saveRoutine;
+  if ($('#c-arr')) $('#c-arr').onclick = pages.arrange;
+  $('#ql-more').onclick = () => { showAll = !showAll; if (!showAll) search = $('#q').value = ''; drawRows(); };
   dock();
+}
+// What was logged today, in one place: tap an entry to change or delete it.
+function todaySheet() {
+  const ev = dayEvents(dayKey(Date.now()));
+  sheet('Logged today', `<div class="list" id="tl">${ev.map(entryHtml).join('')}</div><p class="tiny muted" style="margin:8px 4px 0">Tap an entry to edit or delete it.</p>`, { onMount: sh => bindEntries(sh) });
 }
 const usualQty = id => (isMed(id) && byId(id).dose) || orderCache.usualQty(id);
 function rowHtml(s) {
@@ -197,36 +207,40 @@ function rowHtml(s) {
   if (med) {
     // Facts only: what was taken when, and the published gap. It never says to delay a medication.
     const x = P.suppNear(S, s, logWhen ?? Date.now(), rulesCache);
-    if (x) bits.push(`<span class="low">${esc(x.supp.name)} taken ${esc(fmtTime(x.at))} · usual gap ${esc(P.hrs(x.gap))}</span>`);
+    if (x) bits.push(`<span class="low">${esc(x.supp.name)} taken ${esc(hour(x.at))} · usual gap ${esc(P.hrs(x.gap))}</span>`);
     const late = logWhen == null && P.missedTime(S, s, Date.now());
     if (late) bits.push(`<span class="low">${esc(P.timeLabel(late))} not logged</span>`);
     else if (!tt && s.times.length) bits.push(esc(s.times.map(P.timeLabel).join(', ')));
   }
-  if (near) bits.unshift(`<span class="low">${near.until && logWhen == null ? `Wait until ${esc(fmtTime(near.until))} · ${esc(near.med.name)}` : `Too close to ${esc(near.med.name)} at ${esc(fmtTime(near.at))}`}</span>`);
-  if (med ? !tt || !bits.length : !tt) bits.push(esc(med ? medSummary(s) : ingSummary(s))); // what one tap logs: one pill, drop or dropper, not a whole serving
-  return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${bits.filter(Boolean).join(' · ') || esc(formWord(s.form, 1))}</div></div>
+  if (near) bits.unshift(`<span class="low">${near.until && logWhen == null ? `Wait until ${esc(hour(near.until))} · ${esc(near.med.name)}` : `Too close to ${esc(near.med.name)} at ${esc(hour(near.at))}`}</span>`);
+  if (!bits.length) bits.push(esc(med ? medSummary(s) : ingSummary(s))); // what one tap logs: one pill, drop or dropper, not a whole serving
+  return `<div class="row ${n ? 'sel' : ''}" data-id="${esc(s.id)}" role="listitem">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub ${bits.some(b => b.includes('"low"')) ? 'two' : ''}">${bits.join(' · ')}</div></div>
     <div class="step"><button class="minus" data-d="-1" aria-label="One less ${esc(s.name)}">−</button><button class="q" aria-label="${esc(s.name)} amount">${fmtNum(n)}</button><button class="plus" data-d="1" aria-label="One more ${esc(s.name)}">+</button></div></div>`;
 }
-const medSummary = m => (m.strength ? `1 ${formWord(m.form, 1)} = ${m.strength}` : `${fmtNum(m.dose || 1)} ${formWord(m.form, m.dose || 1)}`);
+const medSummary = m => (m.strength ? `${m.strength} per ${formWord(m.form, 1)}` : `${fmtNum(m.dose || 1)} ${formWord(m.form, m.dose || 1)}`);
 // What one tap logs: one capsule, drop, dropper… (not a whole serving), with what is in it.
 function ingSummary(s) {
   const l = C.ingList(s), ss = +s.servingSize > 0 ? +s.servingSize : 1, comp = C.compoundRows(l);
-  const one = `1 ${formWord(s.form, 1)}`;
-  if (!l.length) return one;
-  const shown = l.filter(i => !comp.has(i));
-  if (shown.length > 3) return `${one} · ${shown.length} ingredients`;
-  return `${one} = ` + shown.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${fmtNum(+(+i.amount / ss).toPrecision(3))} ${C.normUnit(i.unit)}`).join(' · ');
+  if (!l.length) return `1 ${formWord(s.form, 1)}`;
+  const shown = l.filter(i => !comp.has(i)), amt = i => `${fmtNum(+(+i.amount / ss).toPrecision(3))} ${C.normUnit(i.unit)}`;
+  if (shown.length > 3) return `${shown.length} ingredients`;
+  if (shown.length === 1) return `${amt(shown[0])} per ${formWord(s.form, 1)}`;
+  return shown.map(i => `${C.shortName(i.name).replace(/^Vitamin /, '')} ${amt(i)}`).join(' · ');
 }
 function drawRows() {
   if ($('#qm')) $('#qm').innerHTML = activeMeds().map(rowHtml).join('');
-  const q = search.trim().toLowerCase();
-  const rows = orderCache.order.filter(s => !q || `${s.name} ${s.brand || ''}`.toLowerCase().includes(q));
+  // The first screen holds what's usually taken; the rest is one tap away. Anything picked always shows.
+  const every = orderCache.order, often = every.filter(s => orderCache.often(s) || qty[s.id]), tuck = every.length - often.length;
+  const fold = tuck > 0 && often.length > 0, q = search.trim().toLowerCase(), more = $('#ql-more');
+  const rows = q ? every.filter(s => `${s.name} ${s.brand || ''}`.toLowerCase().includes(q)) : fold && !showAll ? often : every;
   $('#ql').innerHTML = rows.map(rowHtml).join('') || `<div class="empty small" style="padding:20px">No match for “${esc(search)}”</div>`;
+  $('#q').hidden = every.length <= 12 || (fold && !showAll);
+  more.hidden = !fold; more.textContent = showAll ? 'Show fewer' : `Show ${tuck} more`;
 }
 function setQty(id, n) {
   n = Math.round(n * 100) / 100;
   if (n > 0) qty[id] = n; else delete qty[id];
-  if (activeRoutine) activeRoutine = null, $$('.chip.on, .rt.on').forEach(c => c.classList.remove('on'));
+  if (activeRoutine) activeRoutine = null, $$('.rt.on').forEach(c => c.classList.remove('on'));
   const row = $(`.row[data-id="${CSS.escape(id)}"]`);
   if (row) {
     row.classList.toggle('sel', n > 0);
@@ -251,16 +265,19 @@ function pickQty(id) {
   });
 }
 function dock() {
-  if (tab !== 'log' || !(active().length || activeMeds().length)) { $('#dock').hidden = true; return; }
-  const d = $('#dock'); d.hidden = false;
-  const ids = Object.keys(qty), n = ids.reduce((a, k) => a + qty[k], 0);
+  const ids = Object.keys(qty), d = $('#dock');
+  if ($('#c-rt')) $('#c-rt').hidden = ids.length < 2 || !!activeRoutine;
+  // Nothing picked and no other time chosen: the list gets the space.
+  if (tab !== 'log' || !(active().length || activeMeds().length) || !(ids.length || logWhen != null)) { d.hidden = true; return; }
+  d.hidden = false;
+  const n = ids.reduce((a, k) => a + qty[k], 0);
   const custom = logWhen != null;
   d.innerHTML = `<button class="when ${custom ? 'custom' : ''}" id="d-when">${ic('clock')}${custom ? esc(fmtDay(logWhen) === 'Today' ? fmtTime(logWhen) : `${fmtDay(logWhen)} ${fmtTime(logWhen)}`) : 'Now'}</button>
     <button class="btn" id="d-log" ${ids.length ? '' : 'disabled'}>${ids.length ? `Log ${countItems(ids)}${n !== ids.length ? ` · ${fmtNum(n)}` : ''}` : 'Tap what you took'}</button>
-    ${ids.length ? `<button class="clr" id="d-clr" aria-label="Clear selection">${ic('x')}</button>` : ''}`;
+    <button class="clr" id="d-clr" aria-label="Clear selection">${ic('x')}</button>`;
   $('#d-when').onclick = pickWhen;
   $('#d-log').onclick = saveLog;
-  if ($('#d-clr')) $('#d-clr').onclick = () => { qty = {}; activeRoutine = null; renderLog(); };
+  $('#d-clr').onclick = () => { if (!ids.length) logWhen = null; qty = {}; activeRoutine = null; renderLog(); };
 }
 function pickWhen() {
   const now = new Date(), at = (dd, h, m = 0) => { const d = new Date(); d.setDate(d.getDate() + dd); d.setHours(h, m, 0, 0); return d.getTime(); };
@@ -369,7 +386,7 @@ function routinesSheet() {
       $$('[data-t]', sh).forEach(i => i.onchange = () => { const r = S.routines.find(x => x.id === i.dataset.t); if (P.validTime(i.value)) r.time = i.value; else delete r.time; save(); draw(); });
       draw();
     },
-    onClose: () => { if (tab === 'log') renderLog(); },
+    onClose: () => { if (tab === 'log' || tab === 'more') render(); },
   });
 }
 // Hand the reminders to Calendar. iPhone Safari shows its "Add All" sheet when it opens the file directly.
@@ -476,7 +493,7 @@ const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform 
 const standalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 function installBanner() {
   if (!isIOS || standalone() || S.settings.hideInstall) return '';
-  return `<div class="banner" id="bn-inst"><span class="bi" style="color:var(--acc)">${ic('share')}</span><div><b>Install first:</b> tap <b>Share</b> (on iOS 26 it’s under <b>•••</b>), then <b>Add to Home Screen</b>. Safari and the installed app keep separate data.</div><button class="x" data-x="hideInstall" aria-label="Dismiss">×</button></div>`;
+  return `<div class="banner" id="bn-inst"><span class="bi" style="color:var(--acc)">${ic('share')}</span><div><b>Install first:</b> tap <b>Share</b> (under <b>•••</b> on iOS 26), then <b>Add to Home Screen</b>. Data here doesn’t move over.</div><button class="x" data-x="hideInstall" aria-label="Dismiss">×</button></div>`;
 }
 function backupBanner() {
   const last = S.settings.lastBackup || 0, snooze = S.settings.backupSnooze || 0;
@@ -487,7 +504,25 @@ function demoBanner() {
   if (!C.hasSampleData(S)) return '';
   return `<div class="banner demo" id="bn-demo"><span class="bi">${ic('info')}</span><div><b>You're seeing sample data.</b> <button class="link" id="dm-rm">Remove sample data</button></div></div>`;
 }
-const banners = () => installBanner() + (demoBanner() || backupBanner());
+// One at a time, so they never push the list down the screen.
+const banners = () => demoBanner() || installBanner() || trialBanner() || newsBanner() || backupBanner();
+function trialBanner() {
+  const t = S.trials.find(t => !t.seen && H.trialState(t).state === 'done'); if (!t) return '';
+  return `<div class="banner" id="bn-trial"><span class="bi" style="color:var(--acc)">${ic('trial')}</span><div><b>${esc(pages.tName(t))}</b> is finished. <button class="link" data-trial="${esc(t.id)}">See the summary</button></div></div>`;
+}
+// Shown once to people who used an earlier version, because History moved.
+function newsBanner() {
+  if (S.settings.news28 || !S.logs.length || S.demo) return '';
+  return `<div class="banner" id="bn-news"><span class="bi" style="color:var(--acc)">${ic('info')}</span><div><b>New layout.</b> History is the calendar button above. <button class="link" id="nw-go">What’s new</button></div><button class="x" data-x="news28" aria-label="Dismiss">×</button></div>`;
+}
+function newsSheet() {
+  S.settings.news28 = true; save();
+  sheet('What’s new', `<div class="card">${[['Today', 'One card per routine. Items you rarely take are under “Show more”. The Log button appears when you pick something.'],
+    ['Stats', 'Four short sections, ingredient groups, and tools to compare anything or any two periods.'],
+    ['More', 'History, symptoms, lab results, trials, cost, backups and text size.'],
+    ['Supplements', 'Search, sort, and your own groups such as Sleep or Joints. Edit an item to set its group, color or price.']].map(([t, d]) => `<div class="tour"><div><b>${t}</b><p>${d}</p></div></div>`).join('')}</div>`, {
+    foot: '<button class="btn" id="nw-ok">Got it</button>', onMount: () => { $('#nw-ok').onclick = closeSheet; }, onClose: () => render() });
+}
 async function removeSample(skipConfirm) {
   const n = C.sampleCounts(S);
   const parts = [n.supps && plural(n.supps, 'supplement'), n.logs && plural(n.logs, 'log entry', 'log entries'), n.checkins && plural(n.checkins, 'check-in'), n.routines && plural(n.routines, 'routine')].filter(Boolean);
@@ -504,6 +539,8 @@ function bindBanner() {
   $$('.banner [data-x]').forEach(b => b.onclick = () => { const k = b.dataset.x; S.settings[k] = k === 'backupSnooze' ? Date.now() + 14 * DAY : true; save(); b.closest('.banner').remove(); });
   if ($('#bk-now')) $('#bk-now').onclick = exportBackup;
   if ($('#dm-rm')) $('#dm-rm').onclick = () => removeSample();
+  if ($('#nw-go')) $('#nw-go').onclick = newsSheet;
+  $$('[data-trial]').forEach(b => b.onclick = () => pages.trialDetail(S.trials.find(t => t.id === b.dataset.trial)));
 }
 
 /* ================================================================ CHECK-IN */
@@ -511,14 +548,15 @@ function openCheckin(existing) {
   const c = existing ? { ...existing } : { ts: Date.now() };
   const ms = C.metricsOf(S);
   const local = ts => { const d = new Date(ts); return `${dayKey(ts)}T${C.pad(d.getHours())}:${C.pad(d.getMinutes())}`; };
-  sheet(existing ? 'Edit check-in' : 'How do you feel?', `
+  sheet(existing ? 'Edit check-in' : 'How do you feel?', `${existing ? '' : pages.feelTabs('rate')}
     <p class="tiny muted" style="margin:0 0 4px">1 = poor, 5 = great${ms.some(m => m.low) ? `. For ${esc(ms.filter(m => m.low).map(m => m.l).join(', '))}: 1 = none, 5 = severe` : ''}. Skip any you like.</p>
     ${ms.map(m => `<div class="srow"><span class="sl">${esc(m.l)}${m.low ? '<small>lower is better</small>' : ''}</span><div class="scale" data-k="${esc(m.k)}">${[1, 2, 3, 4, 5].map(n => `<button class="${c[m.k] === n ? 'on' : ''}" data-n="${n}" aria-label="${esc(m.l)} ${n}">${n}</button>`).join('')}</div></div>`).join('')}
-    <label class="f">Notes or symptoms</label><textarea class="in" id="cn" rows="2" placeholder="e.g. headache after lunch, slept 6 hours">${esc(c.note || '')}</textarea>
+    <label class="f">Notes</label><textarea class="in" id="cn" rows="2" placeholder="e.g. headache after lunch, slept 6 hours">${esc(c.note || '')}</textarea>
     <label class="f">When</label><input class="in" type="datetime-local" id="ct" value="${local(c.ts)}">
     <div style="display:flex;justify-content:space-between;margin-top:10px">${existing ? `<button class="btn danger sm" id="cdel">${ic('trash')}Delete</button>` : '<span></span>'}<button class="link" id="cm">Change what you rate</button></div>`, {
     foot: `<button class="btn" id="cs">${existing ? 'Save changes' : 'Save check-in'}</button>`,
     onMount: sh => {
+      if (!existing) pages.bindFeelTabs(sh);
       $$('.scale', sh).forEach(sc => sc.onclick = e => {
         const b = e.target.closest('button'); if (!b) return;
         const k = sc.dataset.k, n = +b.dataset.n;
@@ -562,102 +600,20 @@ function editMetrics() {
   });
 }
 
-/* ================================================================ STATS */
-const RANGES = [[7, '7D'], [30, '30D'], [90, '90D'], [365, '1Y'], [0, 'All']];
-function renderStats() {
-  const st = C.computeStats(S, { days: statDays });
-  header('Stats', S.logs.length ? `${C.fmtDate(st.from, { year: false })} – ${C.fmtDate(st.to, { year: false })} · ${plural(st.N, 'day')}` : '', `<button class="pill acc" id="b-share">${ic('share')}Share</button>`);
-  $('#b-share').onclick = () => openShare();
-  const v = $('#view');
-  if (!S.logs.length) { v.innerHTML = `<div class="empty"><div class="art">${ic('stats')}</div><h2>No data yet</h2><p>Log your supplements for a few days and your daily averages show up here.</p></div>`; return; }
-  const ins = C.insights(S, st);
-  const ul = ins.filter(x => x.kind === 'ul'), ov = ins.filter(x => x.kind === 'overlap');
-  const avgUnits = st.unitsPerDay.reduce((a, b) => a + b, 0) / st.N;
-  const ings = st.ings;
-  v.innerHTML = demoBanner() + `
-    <div class="seg" role="tablist">${RANGES.map(([d, l]) => `<button data-r="${d}" class="${d === statDays ? 'on' : ''}" role="tab" aria-selected="${d === statDays}">${l}</button>`).join('')}</div>
-    <div class="kpis">
-      <div class="kpi"><b>${st.daysLogged}<span style="display:inline;font-size:13px;color:var(--muted)">/${st.N}</span></b><span>days logged</span></div>
-      <div class="kpi"><b>${Math.round(st.daysLogged / st.N * 100)}%</b><span>consistency</span></div>
-      <div class="kpi"><b>${fmtNum(avgUnits, 1)}</b><span>units a day</span></div>
-      <div class="kpi"><b>${st.streak}</b><span>day streak</span></div>
-    </div>
-    ${ul.length ? `<div class="notice"><b>Above the adult upper limit</b><ul>${ul.map(x => `<li>${esc(x.text)}</li>`).join('')}</ul><div class="tiny" style="margin-top:6px">From supplements alone (food not counted). Worth reviewing with your provider.</div></div>` : ''}
-    <div class="card"><h3><span>Ingredients · average per day</span><span class="tiny">% Daily Value</span></h3>
-      ${ings.map(i => {
-        const pct = i.dvPct;
-        return `<div class="ing" data-k="${esc(i.k)}"><div class="n">${esc(i.key)}${i.overUL ? '<span class="flag">UL</span>' : ''}</div><div class="v">${esc(C.fmtAmount(i.avg, i.unit))}</div>
-          ${pct != null ? `<div class="bar"><i class="${i.overUL ? 'over' : ''}" style="width:${Math.max(2, Math.min(100, pct))}%"></i></div><div class="p">${fmtNum(pct, 0)}%</div>` : `<div class="p">–</div><div class="nb">${i.daysTaken} of ${st.N} days · no Daily Value</div>`}</div>`;
-      }).join('') || '<p class="muted small">Your supplements have no ingredient amounts yet. Add them in the Supps tab.</p>'}
-      <p class="tiny muted" style="margin:8px 0 0">Average over all ${plural(st.N, 'day')}. Bar fills at 100% of the Daily Value. Tap an ingredient for details.</p>
-    </div>
-    ${ov.length ? `<div class="card"><h3>From more than one product</h3>${ov.map(x => `<div class="small" style="padding:3px 0">${esc(x.text)}</div>`).join('')}</div>` : ''}
-    <div class="card"><h3><span>By supplement</span><span class="tiny">days taken</span></h3>
-      ${st.supps.map(su => { const s = byId(su.sid); if (!s) return ''; return `<div class="adh"><span><b style="font-weight:620">${esc(s.name)}</b></span><span class="r">${su.daysTaken}/${st.N} · ${fmtNum(su.avgOnDays, 1)} ${esc(formWord(s.form, su.avgOnDays))}${su.typicalMin != null ? ` · ~${C.fmtClock(Math.round(su.typicalMin / 30) * 30)}` : ''}</span><div class="bar"><i style="width:${Math.round(su.adherence * 100)}%"></i></div></div>`; }).join('')}
-    </div>
-    ${st.meds.length ? `<div class="card med"><h3><span>Medications</span><span class="tiny">days logged</span></h3>
-      ${st.meds.map(x => { const m = byId(x.sid); return `<div class="adh"><span><b style="font-weight:620">${esc(m.name)}</b></span><span class="r">${x.daysTaken}/${st.N} · ${plural(x.doses, 'dose')}</span><div class="bar"><i style="width:${Math.round(x.daysTaken / st.N * 100)}%"></i></div></div>`; }).join('')}</div>` : ''}
-    <div class="card"><h3>Supplement units per day</h3>${barChart(st.unitsPerDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'] })}</div>
-    ${feelCard(st)}`;
-  $$('[data-r]', v).forEach(b => b.onclick = () => { statDays = +b.dataset.r; renderStats(); });
-  bindBanner();
-  $$('.ing[data-k]', v).forEach(r => r.onclick = () => ingDetail(st, st.ings.find(i => i.k === r.dataset.k)));
-  if ($('#b-cmp')) $('#b-cmp').onclick = () => compareSheet(st);
-  if ($('#b-feel2')) $('#b-feel2').onclick = () => openCheckin();
-}
-function feelCard(st) {
-  const ms = C.metricsOf(S);
-  if (!st.checks.length) return `<div class="card"><h3>How you feel</h3><p class="small muted" style="margin:0 0 10px">Rate energy, mood, sleep and more with <b>Feel</b> on the Today screen. Over time you can see how you felt alongside what you took.</p><button class="btn sec sm" id="b-feel2">${ic('smile')}Add a check-in</button></div>`;
-  const rows = ms.map(m => {
-    const d = C.dailyMetric(st.checks, st.days, m.k), xs = d.filter(x => x != null);
-    if (!xs.length) return '';
-    return `<div class="ck"><span>${esc(m.l)}</span>${sparkline(d)}<b>${fmtNum(xs.reduce((a, b) => a + b, 0) / xs.length, 1)}</b></div>`;
-  }).join('');
-  return `<div class="card"><h3><span>How you feel</span><span class="tiny">average of 1–5 · ${plural(st.checks.length, 'check-in')}</span></h3>${rows}
-    <button class="btn sec sm" id="b-cmp" style="margin-top:8px">Compare with what you took</button></div>`;
-}
-function ingDetail(st, i) {
-  const r = NUTRIENTS[i.key], base = r && i.fam === 'mass' ? (u => u * (C.inUnit(1, r.unit) ? 1 / C.inUnit(1, r.unit) : 1)) : null;
-  const dvBase = r && r.dv && i.fam === 'mass' ? r.dv / C.inUnit(1, r.unit) : null;
-  const ulBase = r && r.ul && i.fam === 'mass' ? r.ul / C.inUnit(1, r.unit) : null;
-  const names = [...new Set(st.logs.flatMap(l => l.items.map(it => byId(it.s)).filter(Boolean)).flatMap(s => { const l = C.ingList(s), comp = C.compoundRows(l); return l.filter(x => C.ingKey(x, comp) === i.key).map(x => x.name); }))];
-  void base;
-  sheet(i.key, `
-    <div class="kpis" style="grid-template-columns:repeat(3,minmax(0,1fr))">
-      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.avg, i.unit))}</b><span>average a day</span></div>
-      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.avgTaken, i.unit))}</b><span>on days taken (${i.daysTaken})</span></div>
-      <div class="kpi"><b style="font-size:17px">${esc(C.fmtAmount(i.max, i.unit))}</b><span>highest day${i.maxDay ? ` (${esc(C.fmtDate(C.parseDayKey(i.maxDay), { year: false }))})` : ''}</span></div>
-    </div>
-    <div class="card"><h3><span>Per day</span><span class="tiny">${dvBase ? '- - Daily Value' : ''}${ulBase ? ' · orange = upper limit' : ''}</span></h3>${barChart(i.perDay, { labels: [C.fmtDate(st.from, { year: false }), 'Today'], ref: dvBase, ul: ulBase, warnAbove: ulBase })}</div>
-    <div class="card"><h3>Reference for adults</h3>
-      ${r ? `<div class="kv"><span>Daily Value (DV)</span><span>${r.dv ? `${fmtNum(r.dv)} ${esc(r.unit)}${i.dvPct != null ? ` · you average ${fmtNum(i.dvPct, 0)}%` : ''}` : 'none'}</span></div>
-      <div class="kv"><span>Upper limit (UL)</span><span>${r.ul ? `${fmtNum(r.ul)} ${esc(r.unit)}${i.ulPct != null ? ` · highest day ${fmtNum(i.ulPct, 0)}%` : ''}` : 'none set'}</span></div>
-      ${i.overUL ? `<div class="kv"><span>Days above UL</span><span style="color:var(--warn);font-weight:700">${i.ulDays} of ${st.N}</span></div>` : ''}
-      ${r.ulNote ? `<p class="tiny muted" style="margin:8px 0 0">${esc(r.ulNote)}</p>` : ''}` : '<p class="small muted" style="margin:0">No official daily value or upper limit for this ingredient.</p>'}
-      <p class="tiny muted" style="margin:8px 0 0">${esc(C.REF_SOURCE)} Counts supplements only, not food.</p></div>
-    <div class="card"><h3>Where it comes from</h3>${i.sources.map(x => `<div class="src"><span>${esc(byId(x.sid)?.name || '(removed)')}</span><span class="muted">${fmtNum(x.pct, 0)}%</span><div class="bar"><i style="width:${x.pct}%"></i></div></div>`).join('')}
-      ${names.length ? `<p class="tiny muted" style="margin:8px 0 0">On labels as: ${esc(names.join('; '))}</p>` : ''}</div>`);
-}
-function compareSheet(st) {
-  const rows = C.compareMetrics(S, st);
-  const fmtRow = r => `<div class="kv"><span><b>${esc(r.name)}</b><br><span class="small muted">${esc(r.metric.l)} · ${r.type === 'with' ? 'days taken vs. not' : `3 weeks after vs. before starting (${esc(C.fmtDate(r.since, { year: false }))})`}</span></span>
-    <span style="white-space:nowrap"><b style="color:${r.d > 0.05 ? 'var(--good)' : r.d < -0.05 ? 'var(--warn)' : 'inherit'}">${fmtNum(r.a, 1)}</b> vs ${fmtNum(r.b, 1)}<br><span class="tiny muted">${r.na} vs ${r.nb} ratings</span></span></div>`;
-  sheet('Compare', `<p class="small muted" style="margin-top:0">Average rating on days you took each supplement vs. days you didn't, and before vs. after you started one. Needs at least 3 ratings on each side. This shows patterns, not cause and effect: sleep, stress, food and other changes matter too.</p>
-    <div class="card">${rows.slice(0, 30).map(fmtRow).join('') || '<p class="small muted" style="margin:0">Not enough check-ins yet. Keep rating how you feel and check back in a week or two.</p>'}</div>`);
-}
-
-/* ---------- entries (logs + check-ins) for a day, shared by Today and History ---------- */
+/* ---------- entries (logs, check-ins, symptoms) for a day, shared by Today and History ---------- */
 function dayEvents(k) {
-  return [...S.logs.filter(l => dayKey(l.ts) === k).map(l => ({ t: 'l', ts: l.ts, l })), ...S.checkins.filter(c => dayKey(c.ts) === k).map(c => ({ t: 'c', ts: c.ts, c }))].sort((a, b) => a.ts - b.ts);
+  return [...S.logs.filter(l => dayKey(l.ts) === k).map(l => ({ t: 'l', ts: l.ts, l })), ...S.checkins.filter(c => dayKey(c.ts) === k).map(c => ({ t: 'c', ts: c.ts, c })), ...S.symptoms.filter(y => dayKey(y.ts) === k).map(y => ({ t: 'y', ts: y.ts, y }))].sort((a, b) => a.ts - b.ts);
 }
 function entryHtml(e) {
   const ms = C.metricsOf(S), pen = `<span class="chev" aria-hidden="true">${ic('edit')}</span>`;
+  if (e.t === 'y') return `<div class="entry" role="button" tabindex="0" data-sy="${esc(e.y.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} symptom"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d"><span class="tag feel">${esc(e.y.name)} ${e.y.sev}/10</span>${e.y.note ? `<div class="small muted" style="margin-top:2px">${esc(e.y.note)}</div>` : ''}</div>${pen}</div>`;
   return e.t === 'l'
     ? `<div class="entry" role="button" tabindex="0" data-log="${esc(e.l.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} entry"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${e.l.items.map(i => `<span class="tag ${isMed(i.s) ? 'med' : ''}">${esc(byId(i.s)?.name || '(removed)')} ×${fmtNum(i.q)}</span>`).join('')}${e.l.note ? `<div class="small muted" style="margin-top:2px">${esc(e.l.note)}</div>` : ''}</div>${pen}</div>`
     : `<div class="entry" role="button" tabindex="0" data-ck="${esc(e.c.id)}" aria-label="Edit or delete the ${esc(fmtTime(e.ts))} check-in"><div class="t">${esc(fmtTime(e.ts))}</div><div class="d">${ms.filter(m => e.c[m.k]).map(m => `<span class="tag feel">${esc(m.l)} ${e.c[m.k]}</span>`).join('')}${e.c.note ? `<div class="small muted" style="margin-top:2px">${esc(e.c.note)}</div>` : ''}</div>${pen}</div>`;
 }
 function bindEntries(root) {
   $$('[data-log]', root).forEach(r => r.onclick = () => editLog(S.logs.find(l => l.id === r.dataset.log)));
+  $$('[data-sy]', root).forEach(r => r.onclick = () => pages.symptomSheet(S.symptoms.find(y => y.id === r.dataset.sy)));
   $$('[data-ck]', root).forEach(r => r.onclick = () => openCheckin(S.checkins.find(c => c.id === r.dataset.ck)));
 }
 
@@ -666,12 +622,12 @@ function renderHistory() {
   const now = new Date();
   if (!calMonth) calMonth = { y: now.getFullYear(), m: now.getMonth() };
   if (!selDay) selDay = dayKey(Date.now());
-  header('History', `${plural(S.logs.length, 'log')} · ${plural(S.checkins.length, 'check-in')}`, `<button class="pill" id="b-share2">${ic('share')}Export</button>`);
+  header('History', `${plural(S.logs.length, 'log')} · ${plural(S.checkins.length, 'check-in')}`, `<button class="ibtn" id="b-share2" aria-label="Share and export">${ic('share')}</button>`, true);
   $('#b-share2').onclick = () => openShare();
   const v = $('#view');
   const units = {}, feel = {};
   for (const l of S.logs) { const k = dayKey(l.ts); units[k] = (units[k] || 0) + C.logUnits(l); }
-  for (const c of S.checkins) feel[dayKey(c.ts)] = true;
+  for (const c of [...S.checkins, ...S.symptoms]) feel[dayKey(c.ts)] = true;
   const vals = Object.values(units).sort((a, b) => a - b), med = vals.length ? vals[Math.floor(vals.length / 2)] : 1;
   const first = new Date(calMonth.y, calMonth.m, 1), startDow = first.getDay(), dim = new Date(calMonth.y, calMonth.m + 1, 0).getDate();
   const todayK = dayKey(Date.now());
@@ -689,7 +645,7 @@ function renderHistory() {
   const ms = C.metricsOf(S);
   v.innerHTML = `
     <div class="card" style="padding:10px 10px 8px"><div class="cal-h"><button class="ibtn" id="cm-p" aria-label="Previous month" style="box-shadow:none;background:var(--fill)">${ic('left')}</button><b>${esc(mName)}</b><button class="ibtn" id="cm-n" aria-label="Next month" style="box-shadow:none;background:var(--fill)">${ic('right')}</button></div>
-      <div class="cal" id="cal">${cells}</div><div class="cal-k"><span><i class="kd"></i>supplements logged</span><span><i class="kc"></i>check-in</span></div></div>
+      <div class="cal" id="cal">${cells}</div><div class="cal-k"><span><i class="kd"></i>supplements logged</span><span><i class="kc"></i>how you felt</span></div></div>
     <div class="sec-h"><span style="color:var(--ink);font-size:17px">${esc(fmtDay(dayTs) === 'Today' || fmtDay(dayTs) === 'Yesterday' ? fmtDay(dayTs) + ', ' + C.fmtDate(dayTs, { year: false }) : longDate(dayTs))}</span>
       <span>${dayLogs.length ? plural(dayLogs.reduce((a, l) => a + C.logUnits(l), 0), 'unit') : ''}</span></div>
     ${ev.length ? `<div class="list">${ev.map(entryHtml).join('')}</div><p class="tiny muted" style="margin:6px 4px 0">Tap an entry to edit or delete it.</p>`
@@ -759,6 +715,7 @@ function editLog(l) {
 }
 
 /* ================================================================ SUPPS */
+let suppSearch = '', suppSort = 'name', suppGroup = '';
 function renderSupps() {
   header('Supplements', S.supps.length ? `${active().length} active${S.supps.length > active().length ? ` · ${S.supps.length - active().length} archived` : ''}` : '', `<button class="pill acc" id="b-add">${ic('plus')}Add</button>`);
   $('#b-add').onclick = () => openAdd();
@@ -768,22 +725,32 @@ function renderSupps() {
     $('#e-add2').onclick = () => openAdd();
     return;
   }
+  const mine = H.myGroups(S); if (!mine.includes(suppGroup)) suppGroup = '';
   const row = s => {
-    const dl = daysLeft(s), n = C.ingList(s).length;
-    return `<div class="row" data-id="${esc(s.id)}" style="cursor:pointer">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${esc([s.brand, n ? plural(n, 'ingredient') : 'no ingredients yet', `${fmtNum(s.servingSize)} ${formWord(s.form, s.servingSize)}/serving`].filter(Boolean).join(' · '))}</div></div>
-      <div class="small muted" style="text-align:right;flex:none;padding-right:6px">${s.stock !== '' && s.stock != null ? `${fmtNum(+s.stock)} left${dl != null ? `<br><span class="${dl <= 7 ? 'bold' : ''}" style="${dl <= 7 ? 'color:var(--warn)' : ''}">~${dl} days</span>` : ''}` : ''}</div></div>`;
+    const dl = daysLeft(s), n = C.ingList(s).length, low = dl != null && dl <= 7;
+    return `<div class="row" data-id="${esc(s.id)}" style="cursor:pointer">${avatar(s)}<div class="main"><div class="nm">${esc(s.name)}</div><div class="sub">${esc([s.brand, n ? plural(n, 'ingredient') : 'no ingredients yet'].filter(Boolean).join(' · '))}</div></div>
+      ${stockTracked(s) ? `<div class="small muted end">${dl != null ? `<span class="${low ? 'warnt' : ''}">${plural(dl, 'day')}</span><br>` : ''}<span class="tiny">${fmtNum(+s.stock)} left</span></div>` : ''}</div>`;
   };
-  const act = active().sort((a, b) => a.name.localeCompare(b.name)), arch = S.supps.filter(s => s.archived).sort((a, b) => a.name.localeCompare(b.name));
-  v.innerHTML = (demoBanner() || backupBanner()) + `<div class="list" id="sl">${act.map(row).join('')}</div>
+  const cnt = new Map(); if (suppSort === 'taken') for (const l of S.logs) if (l.ts > Date.now() - 60 * DAY) for (const i of l.items) cnt.set(i.s, (cnt.get(i.s) || 0) + 1);
+  const name = (a, b) => a.name.localeCompare(b.name), left = s => daysLeft(s) ?? (stockTracked(s) ? 1e5 : 1e6);
+  const by = { name, low: (a, b) => left(a) - left(b) || name(a, b), taken: (a, b) => (cnt.get(b.id) || 0) - (cnt.get(a.id) || 0) || name(a, b), added: (a, b) => (b.created || 0) - (a.created || 0) || name(a, b) }[suppSort];
+  const act = active(), arch = S.supps.filter(s => s.archived).sort(name);
+  v.innerHTML = (demoBanner() || backupBanner()) + (act.length > 5 ? `<div class="tools"><input class="search" id="sq" type="search" placeholder="Search" value="${esc(suppSearch)}" autocomplete="off" aria-label="Search supplements">${selPill('s-sort', [['name', 'A to Z'], ['low', 'Running low first'], ['taken', 'Most taken'], ['added', 'Newest']], suppSort, 'Sort by')}</div>` : '')
+    + (mine.length ? `<div class="chips tight">${['', ...mine].map(g => `<button class="chip ${g === suppGroup ? 'on' : ''}" data-g="${esc(g)}">${esc(g || 'All')}</button>`).join('')}</div>` : '')
+    + `<div class="list" id="sl"></div>
     ${arch.length ? `<details class="more" style="margin-top:12px"><summary>Archived (${arch.length})</summary><div class="list" id="sl2">${arch.map(row).join('')}</div></details>` : ''}
-    <div class="menu" style="margin-top:14px"><button id="s-rt"><span class="ic">${ic('repeat')}</span><span><b>Routines and reminders</b><small>${S.routines.length ? esc(S.routines.map(r => r.name + (P.validTime(r.time) ? ' ' + P.timeLabel(r.time) : '')).join(', ')) : 'Log your usual stack with one tap'}</small></span></button>
-    <button id="s-med"><span class="ic med">${ic('pill')}</span><span><b>Medications and spacing</b><small>${activeMeds().length ? esc(activeMeds().map(m => m.name).join(', ')) : 'What to keep hours apart from your supplements'}</small></span></button>
-    <button id="s-share"><span class="ic">${ic('share')}</span><span><b>Share, export &amp; backup</b><small>${S.settings.lastBackup ? `Last backup ${esc(fmtDay(S.settings.lastBackup))}` : '<span class="warnt">Never backed up</span>'}</small></span></button></div>`;
+    <div class="menu" style="margin-top:14px"><button id="s-rt"><span class="ic">${ic('repeat')}</span><span><b>Routines and reminders</b><small>${S.routines.length ? esc(S.routines.map(r => r.name + (P.validTime(r.time) ? ' ' + P.timeLabel(r.time) : '')).join(', ')) : 'Log your usual stack with one tap'}</small></span></button></div>`;
+  const draw = () => {
+    const q = suppSearch.trim().toLowerCase(), hit = s => `${s.name} ${s.brand || ''} ${C.ingList(s).map(i => i.name).join(' ')}`.toLowerCase().includes(q);
+    $('#sl').innerHTML = act.filter(s => (!suppGroup || (s.groups || []).includes(suppGroup)) && (!q || hit(s))).sort(by).map(row).join('') || '<div class="empty small" style="padding:20px">No match</div>';
+  };
+  draw();
   bindBanner();
-  $$('.row[data-id]', v).forEach(r => r.onclick = () => editSupp(byId(r.dataset.id)));
+  for (const l of $$('#sl, #sl2', v)) l.onclick = e => { const r = e.target.closest('.row'); if (r) editSupp(byId(r.dataset.id)); };
+  if ($('#sq')) $('#sq').oninput = e => { suppSearch = e.target.value; draw(); }; else suppSearch = '';
+  if ($('#s-sort')) $('#s-sort').onchange = e => { suppSort = e.target.value; render(); };
+  $$('[data-g]', v).forEach(b => b.onclick = () => { suppGroup = b.dataset.g; render(); });
   $('#s-rt').onclick = routinesSheet;
-  $('#s-med').onclick = () => go('meds');
-  $('#s-share').onclick = () => openShare();
 }
 let askedSample = false;
 async function openAdd() {
@@ -1119,6 +1086,7 @@ function editSupp(s, draft = {}) {
   const ph = { front: { blob: draft.frontBlob || null }, facts: { blob: draft.photoBlob || null }, facts2: { blob: draft.photo2Blob || null } };
   for (const k in ph) ph[k].url = ph[k].blob ? URL.createObjectURL(ph[k].blob) : null;
   let face = draft.face || null;
+  const own = { groups: [...((s && s.groups) || [])], hue: s ? s.hue : undefined, noFace: !!(s && s.noFace) };
   const ideas = draft.ideas || null;
   const rawText = draft.rawText || '';
   const ingRow = (i, idx) => {
@@ -1164,6 +1132,10 @@ function editSupp(s, draft = {}) {
     <button class="btn sec sm" id="s-addi" style="margin-top:8px">${ic('plus')}Ingredient</button>
     <label class="f">Notes</label><input class="in" id="s-notes" value="${esc(d.notes)}" placeholder="e.g. take with food" autocomplete="off">
     <p class="tiny muted" style="margin:10px 2px 0" id="s-explain"></p>
+    <details class="more" id="s-org"><summary>Group, color and cost</summary>
+      <label class="f">Groups</label><div class="qpick" id="s-grp"></div>
+      <label class="f">Icon</label><div class="hues" id="s-hue"></div>
+      <div class="grid2"><div><label class="f">Price per bottle ($)</label><input class="in" id="s-price" inputmode="decimal" value="${esc(s?.price ?? '')}" placeholder="optional"></div><div><label class="f">Full bottle holds</label><input class="in" id="s-size" inputmode="numeric" value="${esc(s?.size ?? '')}" placeholder="count"></div></div></details>
     ${rawText ? `<details class="more"><summary>Text read from the label</summary><textarea class="in" id="s-raw" rows="7" style="font-size:13px;margin-top:4px">${esc(rawText)}</textarea><button class="btn sec sm" id="s-reparse" style="margin-top:6px">Read this text again</button></details>` : ''}
     ${!isNew ? `<div class="row-btns" style="margin-top:14px"><button class="btn sec sm" id="s-arch">${s.archived ? 'Unarchive' : 'Archive'}</button><button class="btn danger sm" id="s-del">Delete</button></div>` : ''}
     <datalist id="nutrients">${NUTRIENT_NAMES.map(n => `<option value="${esc(n)}">`).join('')}</datalist>`, {
@@ -1171,6 +1143,22 @@ function editSupp(s, draft = {}) {
     onClose: () => setTimeout(() => { for (const k in ph) if (ph[k].url) URL.revokeObjectURL(ph[k].url); }, 1000),
     onMount: sh => {
       const tb = $('#s-ing');
+      const drawOrg = () => {
+        $('#s-grp').innerHTML = [...new Set([...own.groups, ...H.myGroups(S), ...H.GROUP_IDEAS])].map(g => `<button class="chip ${own.groups.includes(g) ? 'on' : ''}" data-gr="${esc(g)}" aria-pressed="${own.groups.includes(g)}">${esc(g)}</button>`).join('') + `<button class="chip ghost" data-gr="">${ic('plus')}New</button>`;
+        const pic = isNew ? face : s.face || face;
+        $('#s-hue').innerHTML = (pic ? `<button class="av img ${own.noFace ? '' : 'on'}" data-h="face" aria-label="Bottle photo"><img src="${FACE_OK.test(pic) ? pic : ''}" alt=""></button>` : '')
+          + HUES.map(h => `<button class="av ${(own.noFace || !pic) && own.hue === h ? 'on' : ''}" style="--h:${h}" data-h="${h}" aria-label="Color">${esc(initials($('#s-name').value || 'Aa'))}</button>`).join('');
+      };
+      drawOrg();
+      $('#s-org').ontoggle = drawOrg;
+      $('#s-grp').onclick = async e => {
+        const b = e.target.closest('[data-gr]'); if (!b) return;
+        const g = b.dataset.gr || ((await promptBox('New group', { placeholder: 'e.g. Sleep' })) || '').slice(0, 24); if (!g) return;
+        const same = own.groups.find(x => x.toLowerCase() === g.toLowerCase());
+        own.groups = same ? (b.dataset.gr ? own.groups.filter(x => x !== same) : own.groups) : [...own.groups, H.myGroups(S).find(x => x.toLowerCase() === g.toLowerCase()) || g];
+        drawOrg();
+      };
+      $('#s-hue').onclick = e => { const b = e.target.closest('[data-h]'); if (!b) return; if (b.dataset.h === 'face') own.noFace = false; else { own.hue = +b.dataset.h; own.noFace = true; } drawOrg(); };
       const sync = () => { d.ingredients = $$('.irw', tb).map(r => { const i = d.ingredients[+r.dataset.i] || {}; const name = $('[data-f=name]', r).value.replace(/\s+/g, ' ').trim(), amount = $('[data-f=amount]', r).value.trim().replace(',', '.'), unit = C.normUnit($('[data-f=unit]', r).value); const changed = name !== i.name || String(amount) !== String(i.amount) || unit !== C.normUnit(i.unit); return changed ? { name, amount, unit, detail: i.detail } : i; }); };
       const redraw = () => { tb.innerHTML = d.ingredients.map(ingRow).join(''); explain(); };
       const explain = () => { const f = $('#s-form').value, ss = parseFloat($('#s-ss').value) || 1; $('#s-explain').textContent = `Logging counts single ${formWord(f, 2)}. ${ss !== 1 ? `One ${formWord(f, 1)} = 1/${fmtNum(ss)} of the amounts above.` : 'One ' + formWord(f, 1) + ' = the amounts above.'}`; };
@@ -1233,6 +1221,8 @@ function editSupp(s, draft = {}) {
         const ings = d.ingredients.filter(i => i.name && isFinite(parseFloat(i.amount))).map(i => ({ name: i.name, amount: parseFloat(i.amount), unit: C.normUnit(i.unit) }));
         const stockV = $('#s-stock').value.trim();
         const obj = { name, brand: $('#s-brand').value.trim(), form: $('#s-form').value, servingSize: parseFloat($('#s-ss').value.replace(',', '.')) > 0 ? parseFloat($('#s-ss').value.replace(',', '.')) : 1, stock: stockV === '' ? '' : Math.max(0, parseFloat(stockV) || 0), notes: $('#s-notes').value.trim() };
+        const numOr = id => { const x = parseFloat($(id).value.replace(',', '.')); return x > 0 ? x : undefined; };
+        Object.assign(obj, { price: numOr('#s-price'), size: numOr('#s-size') ?? (isNew && +obj.stock > 0 ? +obj.stock : undefined), groups: own.groups.length ? own.groups : undefined, hue: own.hue, noFace: own.noFace || undefined });
         if (isNew || String(obj.stock) !== String(s.stock ?? '')) obj.stockAt = Date.now();
         if (isNew) {
           const id = C.uid();
@@ -1277,6 +1267,7 @@ async function deleteSupp(s) {
   for (const l of S.logs) l.items = l.items.filter(it => it.s !== s.id);
   S.logs = S.logs.filter(l => l.items.length);
   for (const r of S.routines) delete r.items[s.id];
+  S.trials = S.trials.filter(t => t.sid !== s.id);
   S.routines = S.routines.filter(r => Object.keys(r.items).length);
   delete qty[s.id];
   store.photos.del(s.id); store.photos.del(s.id + ':front'); store.photos.del(s.id + ':facts2');
@@ -1307,19 +1298,19 @@ async function shareFiles(files, title) {
 async function exportBackup() {
   const text = await store.backupJSON(S);
   const ok = await shareFiles([mkFile(`supps-backup-${stamp()}.json`, text, 'application/json')], 'Supps backup');
-  if (ok) { S.settings.lastBackup = Date.now(); save(); toast('Backup created. Keep it in Files or iCloud Drive.'); if (tab === 'log' || tab === 'supps' || tab === 'meds') render(); }
+  if (ok) { S.settings.lastBackup = Date.now(); save(); toast('Backup created. Keep it in Files or iCloud Drive.'); if (tab !== 'stats') render(); }
 }
 function openShare(defDays) {
   import('./pdf.js').catch(() => {});
-  let days = defDays ?? (statDays || 30);
+  let days = defDays ?? (pages.days || 30);
   const draw = () => {
     const st = C.computeStats(S, { days });
     sheet('Share & export', `
       <div class="seg" id="x-r">${[[30, '30 days'], [90, '90 days'], [365, '1 year'], [0, 'All']].map(([d, l]) => `<button data-d="${d}" class="${d === days ? 'on' : ''}">${l}</button>`).join('')}</div>
       <p class="tiny muted" style="margin:-4px 4px 10px">${S.logs.length ? `Covers ${esc(C.fmtDate(st.from))} to ${esc(C.fmtDate(st.to))}: ${plural(st.logs.length, 'log')}, ${plural(st.checks.length, 'check-in')}.` : 'Nothing logged yet.'}</p>
       <div class="menu">
-        <button data-x="pdf"><span class="ic">${ic('doc')}</span><span><b>PDF report for your provider</b><small>Your regimen, daily averages vs. reference values, flags, how you felt, full log</small></span></button>
-        <button data-x="csv"><span class="ic">${ic('table')}</span><span><b>Spreadsheets (CSV)</b><small>Log, daily totals, averages, regimen, check-ins. Opens in Excel, Numbers, Google Sheets</small></span></button>
+        <button data-x="pdf"><span class="ic">${ic('doc')}</span><span><b>PDF report for your provider</b><small>Your regimen, daily averages vs. reference values, how you felt, symptoms, labs, full log</small></span></button>
+        <button data-x="csv"><span class="ic">${ic('table')}</span><span><b>Spreadsheets (CSV)</b><small>Log, daily totals, averages, symptoms, labs. Opens in Excel, Numbers, Google Sheets</small></span></button>
         <button data-x="txt"><span class="ic">${ic('text')}</span><span><b>Copy text summary</b><small>Paste into a patient-portal message or email</small></span></button>
       </div>
       <div class="menu">
@@ -1369,10 +1360,12 @@ async function doExport(kind, days) {
       mkFile(`supps-regimen-${tag}.csv`, C.csvRegimen(S, st), 'text/csv'),
       ...(S.meds.length ? [mkFile(`supps-medications-${tag}.csv`, C.csvMeds(S, st), 'text/csv')] : []),
       ...(S.checkins.length ? [mkFile(`supps-checkins-${stamp()}.csv`, C.csvCheckins(S), 'text/csv')] : []),
+      ...(S.symptoms.length ? [mkFile(`supps-symptoms-${stamp()}.csv`, H.csvSymptoms(S), 'text/csv')] : []),
+      ...(S.labs.length ? [mkFile(`supps-lab-results-${stamp()}.csv`, H.csvLabs(S), 'text/csv')] : []),
     ], 'Supplement data');
   }
   if (kind === 'txt') {
-    const t = C.textSummary(S, st, { name: S.settings.reportName, meds: C.medReport(S, st).map(x => x.line) });
+    const t = C.textSummary(S, st, { name: S.settings.reportName, meds: C.medReport(S, st).map(x => x.line), ...H.healthLines(S, st) });
     try { await navigator.clipboard.writeText(t); toast('Summary copied. Paste it into a message.'); }
     catch (e) { await shareFiles([mkFile(`supplement-summary-${tag}.txt`, t, 'text/plain')], 'Supplement summary'); }
   }
@@ -1386,7 +1379,7 @@ async function doExport(kind, days) {
       if (!(await confirmBox('Replace data on this phone?', `The backup has ${plural(d.supps.length, 'supplement')} and ${plural(d.logs.length, 'log')}. What's on this phone now will be replaced.`, 'Restore', true))) return;
       await store.copyBefore(S, 'Before restoring a backup');
       S = await store.restoreJSON(text);
-      save(); closeSheet(); qty = {}; go('log'); toast('Backup restored ✓');
+      save(); applyText(); closeSheet(); qty = {}; go('log'); toast('Backup restored ✓');
     } catch (e) { if (e.message !== 'bad' && !(e instanceof SyntaxError)) console.error(e); toast('That file isn’t a Supps backup'); }
   });
 }
@@ -1395,7 +1388,7 @@ const copySize = c => `${plural(c.supps, 'supplement')}, ${plural(c.logs, 'log')
 async function useCopy(c) {
   const next = await store.readCopy(c.id);
   next.settings.lastBackup = Math.max(next.settings.lastBackup || 0, S.settings.lastBackup || 0);
-  S = next; qty = {}; activeRoutine = null; logWhen = null; orderCache = null;
+  S = next; applyText(); qty = {}; activeRoutine = null; logWhen = null; orderCache = null;
   save(); closeSheet(); go('log');
 }
 async function copiesSheet() {
@@ -1424,14 +1417,14 @@ async function rescue() {
     if (v === 'raw') { await shareFiles([mkFile(`supps-damaged-${stamp()}.txt`, store.damagedText() || '', 'text/plain')], 'Supps damaged file'); continue; }
     if (v === 'file') { doExport('restore'); return; }
     if (v === 'copy') try { await useCopy(c); toast('Your data is back.', null, null, 6000); return; } catch (e) { console.error(e); toast('That copy couldn’t be read. Try another one.'); return copiesSheet(); }
-    toast('The copies stay in Stats › Share › Recovery copies.', null, null, 6000);
+    toast('The copies stay in More › Share and back up › Recovery copies.', null, null, 6000);
     return;
   }
 }
 async function wipe() {
-  if (!(await confirmBox('Erase everything?', 'All supplements, logs, check-ins and photos on this phone will be deleted, including the recovery copies. Make a backup first if unsure.', 'Erase', true))) return;
+  if (!(await confirmBox('Erase everything?', 'Everything on this phone, including supplements, logs, labs and photos, will be deleted. The recovery copies go too. Make a backup first if unsure.', 'Erase', true))) return;
   if (!(await confirmBox('Really erase?', 'This can’t be undone.', 'Erase everything', true))) return;
-  S = C.blankState(); await store.clearCopies(); save(); await store.photos.clear(); qty = {}; closeSheet(); go('log'); toast('All data erased');
+  S = C.blankState(); await store.clearCopies(); save(); await store.photos.clear(); qty = {}; closeSheet(); applyText(); go('log'); toast('All data erased');
 }
 
 /* ================================================================ SAMPLE DATA */
@@ -1472,6 +1465,12 @@ let lastDay = dayKey(Date.now());
 setInterval(() => { const k = dayKey(Date.now()); if (k !== lastDay) { lastDay = k; store.dailyCopy(S, k); if (!sheetOpen()) render(); } }, 60000);
 $('#sheet-bg').onclick = closeSheet;
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+const pages = makePages({
+  get S() { return S; }, save, render, go, header, byId, active, activeMeds, avatar, fmtDay, fmtTime, openShare, openCheckin, routinesSheet, applyText,
+  demoBanner, backupBanner, bindBanner, 
+  edit: (x, cost) => { if (isMed(x.id)) return editMed(x); editSupp(x); if (cost) { $('#s-org').open = true; $('#s-price').scrollIntoView({ block: 'center' }); } },
+});
+applyText();
 render();
 store.persist();
 if (store.found !== 'ok') rescue(); else store.dailyCopy(S, dayKey(Date.now()));

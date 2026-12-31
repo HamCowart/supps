@@ -2,6 +2,7 @@
    Uses the PDF standard fonts (Helvetica), so the file is small and opens anywhere. */
 import * as C from './core.js';
 import { medRules, ruleText } from './plan.js';
+import { healthLines } from './health.js';
 
 const { fmtNum, plural, NUTRIENTS, formWord, fmtDate, fmtClock } = C;
 
@@ -352,6 +353,13 @@ export function reportPDF(S, st, { name = '' } = {}) {
       para(doc, 'These are simple averages of self-ratings. They can reflect chance or other changes and do not show cause and effect.', { size: 7.6 });
     }
   }
+
+  /* symptoms, lab results, trials */
+  const more = healthLines(S, st);
+  for (const [title, lines, note] of [
+    ['Symptoms', more.symptoms, ''], ['Lab results', more.labs, 'Typed in by the person, with the ranges printed on their reports. The latest 4 per test.'],
+    ['One-change trials', more.trials, 'Averages before and during each change. They can reflect chance or other changes and do not show cause and effect.'],
+  ]) if (lines.length) { heading(doc, title); bullets(doc, lines, { size: 8.8 }); if (note) para(doc, note, { size: 7.6 }); }
 
   /* notes */
   const notes = [
